@@ -28,27 +28,14 @@ const KIND_SPRITE: u32 = 5u;
 // A rectangle with round corners: p0 is the corner radius; p1, if not zero,
 // makes it an outline that many sixteenths of a pixel thick.
 const KIND_RRECT: u32 = 6u;
-// One segment of a slider body, shaped like a capsule. color.rgb is the
-// track colour and color.a the fade; uv.rgb the border colour; p1 the index
-// of the body's first segment, which is the depth layer the whole body
-// shares.
-const KIND_BODY: u32 = 7u;
 const KIND_SECTOR: u32 = 8u;
 // Flag: `center` is an offset from the latched cursor, not a screen position.
 // The CPU never bakes the cursor into vertex data; it only updates the
 // uniform right before submit.
 const FLAG_AT_CURSOR: u32 = 256u;
 
-// Keep in sync with lib.rs. Each instance gets its own depth layer, later
-// instances higher (the depth test is GREATER), so depth never reorders
-// anything; within a slider body the layer is shared and the part of a
-// segment nearer its centre line lies higher, which merges the segments.
-const MAX_INSTANCES: f32 = 16384.0;
-const LAYER: f32 = 1.0 / (MAX_INSTANCES + 2.0);
-
 struct VsIn {
     @builtin(vertex_index) vi: u32,
-    @builtin(instance_index) ii: u32,
     @location(0) center: vec2<f32>,
     @location(1) half: vec2<f32>,
     @location(2) color: vec4<f32>,
@@ -68,14 +55,6 @@ struct VsOut {
     @location(4) @interpolate(flat) p0: f32,
     @location(5) @interpolate(flat) p1: u32,
     @location(6) uv: vec2<f32>,
-    @location(7) @interpolate(flat) layer: f32,
-    @location(8) @interpolate(flat) border: vec3<f32>,
-    @location(9) @interpolate(flat) depth_only: f32,
-};
-
-struct FsOut {
-    @location(0) color: vec4<f32>,
-    @builtin(frag_depth) depth: f32,
 };
 
 @vertex
@@ -91,7 +70,7 @@ fn vs(i: VsIn) -> VsOut {
     }
     var offset = c * i.half;
     let kind = i.kind & 255u;
-    if (kind == KIND_CAPSULE || kind == KIND_SPRITE || kind == KIND_BODY) {
+    if (kind == KIND_CAPSULE || kind == KIND_SPRITE) {
         let cs = cos(i.p0);
         let sn = sin(i.p0);
         offset = vec2<f32>(offset.x * cs - offset.y * sn, offset.x * sn + offset.y * cs);
@@ -101,61 +80,16 @@ fn vs(i: VsIn) -> VsOut {
     o.pos = vec4<f32>(p / g.screen * 2.0 - 1.0, 0.0, 1.0);
     o.local = c * i.half;
     o.color = i.color;
-    o.kind = i.kind & 255u;
+    o.kind = kind;
     o.half = i.half;
     o.p0 = i.p0;
     o.p1 = i.p1;
     o.uv = mix(i.uv.xy, i.uv.zw, c * 0.5 + 0.5);
-    o.border = i.uv.rgb;
-    o.depth_only = i.uv.a;
-    if (kind == KIND_BODY) {
-        o.layer = f32(i.p1 + 1u) * LAYER;
-    } else {
-        o.layer = f32(i.ii + 1u) * LAYER;
-    }
-    return o;
-}
-
-// osu!stable's slider body, as a function of the distance from the path.
-// Outermost is a shadow (left out here: the body is blended once per pixel), then the
-// border, then the track colour from darker at the edge to lighter in the
-// middle.
-const BODY_SHADOW: f32 = 0.078125; // 1 - 59/64
-const BODY_BORDER: f32 = 0.1875;
-
-fn body(i: VsOut) -> FsOut {
-    let r = i.half.y;
-    let along = max(abs(i.local.x) - (i.half.x - r), 0.0);
-    let dist = length(vec2<f32>(along, i.local.y));
-    let pos = 1.0 - dist / r; // 0 on the outer edge, 1 on the path
-    let a = clamp(r * (1.0 - BODY_SHADOW) - dist + 0.5, 0.0, 1.0);
-    let in_border = clamp(dist - r * (1.0 - BODY_BORDER) + 0.5, 0.0, 1.0);
-    let track = i.color.rgb;
-    let outer = track / 1.1;
-    let inner = min(track * 1.125 + vec3<f32>(0.25), vec3<f32>(1.0));
-    let t = clamp((pos - BODY_BORDER) / (1.0 - BODY_BORDER), 0.0, 1.0);
-    // Interpolate premultiplied track and border so the transition has the
-    // correct opacity and colour even when the track is translucent.
-    let rgb = mix(mix(outer, inner, t) * 0.7, i.border, in_border);
-    let opacity = mix(0.7, 1.0, in_border);
-    let fade = a * i.color.a;
-    let alpha = opacity * fade;
-    var o: FsOut;
-    o.color = vec4<f32>(rgb * fade, alpha);
-    if (i.depth_only > 0.0) {
-        o.color = vec4<f32>(0.0);
-    }
-    o.depth = i.layer + clamp(pos, 0.0, 1.0) * 0.9 * LAYER;
     return o;
 }
 
 @fragment
-fn fs(i: VsOut) -> FsOut {
-    var out: FsOut;
-    out.depth = i.layer;
-    if (i.kind == KIND_BODY) {
-        return body(i);
-    }
+fn fs(i: VsOut) -> @location(0) vec4<f32> {
     if (i.kind == KIND_SPRITE) {
         // No mip levels, so the level can be named and the lookup may sit
         // inside a branch: only the texture that is wanted gets read.
@@ -168,8 +102,7 @@ fn fs(i: VsOut) -> FsOut {
             texel = textureSampleLevel(atlas, atlas_sampler, i.uv, 0.0);
         }
         // The textures are stored premultiplied.
-        out.color = texel * vec4<f32>(i.color.rgb * i.color.a, i.color.a);
-        return out;
+        return texel * vec4<f32>(i.color.rgb * i.color.a, i.color.a);
     }
     var a = 1.0;
     if (i.kind == KIND_DISC) {
@@ -204,6 +137,5 @@ fn fs(i: VsOut) -> FsOut {
         a = f32((i.p1 >> (cy * 3u + cx)) & 1u);
     }
     let alpha = i.color.a * a;
-    out.color = vec4<f32>(i.color.rgb * alpha, alpha);
-    return out;
+    return vec4<f32>(i.color.rgb * alpha, alpha);
 }

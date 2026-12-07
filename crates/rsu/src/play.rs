@@ -1210,19 +1210,20 @@ impl Play {
         let progress = slider_snake_progress(chart.objects[i].t, chart.preempt, self.now);
         let distance = (s.length as f64 * progress as f64) as i64;
         let tip = screen(chart.position_at(s, distance));
-        let id = batch.begin_body();
-        // Both passes must use exactly the same clipped geometry.
-        for depth_only in [true, false] {
-            let mut from = screen((path[0].x, path[0].y));
-            for p in path.iter().skip(1).take_while(|p| p.d < distance) {
+        let start = screen((path[0].x, path[0].y));
+        let mut last = start;
+        let pts = std::iter::once(start)
+            .chain(path.iter().skip(1).take_while(|p| p.d < distance).filter_map(|p| {
                 let to = screen((p.x, p.y));
-                if (to.0 - from.0).hypot(to.1 - from.1) >= 2.0 {
-                    batch.body(id, from, to, r, skin.slider_border, track, fade, depth_only);
-                    from = to;
+                if (to.0 - last.0).hypot(to.1 - last.1) >= 2.0 {
+                    last = to;
+                    Some(to)
+                } else {
+                    None
                 }
-            }
-            batch.body(id, from, tip, r, skin.slider_border, track, fade, depth_only);
-        }
+            }))
+            .chain(std::iter::once(tip));
+        batch.slider_body(pts, r, skin.slider_border, track, fade);
     }
 
     /// Ticks, repeat markers and the ball of slider `i` (the body is `draw_slider_body`).
@@ -1639,11 +1640,14 @@ mod tests {
         let mut batch = unsafe { Batch::over(storage.as_mut_ptr().cast(), storage.len()) };
         let field = Field::new(640.0, 480.0);
         play.draw_slider_body(&mut batch, &Skin::default(), 0, &field, 20.0, 1.0, [255; 3]);
-        let len = batch.len();
-        let instances = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<rsu_gfx::Inst>(), len) };
         let endpoint = field.to_screen(150.0, 100.0).0;
-        let last = instances.iter().filter(|v| v.uv[3] == 0).last().unwrap();
-        let actual = last.center[0] + last.half[0] - 20.0;
+        assert_eq!(batch.slider_draws().len(), 1);
+        let actual = batch
+            .slider_vertices()
+            .iter()
+            .filter(|v| v.dist == 0.0)
+            .map(|v| v.pos[0])
+            .fold(f32::NEG_INFINITY, f32::max);
         assert!((actual - endpoint).abs() < 0.1, "endpoint {actual}, expected {endpoint}");
     }
 
@@ -1684,11 +1688,12 @@ mod tests {
             let mut storage = vec![std::mem::MaybeUninit::<rsu_gfx::Inst>::uninit(); 32];
             let mut batch = unsafe { Batch::over(storage.as_mut_ptr().cast(), storage.len()) };
             play.draw_slider_body(&mut batch, &Skin::default(), 0, &field, 20.0, 1.0, [255; 3]);
-            let items = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<rsu_gfx::Inst>(), batch.len()) };
-            assert_eq!(items.len(), 2);
-            assert!(items.iter().all(|v| v.center.iter().chain(v.half.iter()).all(|x| x.is_finite())));
-            assert_eq!(items[0].center, items[1].center);
-            assert_eq!(items[0].half, items[1].half);
+            assert_eq!(batch.slider_draws().len(), 1);
+            let verts = batch.slider_vertices();
+            assert!(!verts.is_empty());
+            assert!(verts
+                .iter()
+                .all(|v| v.pos[0].is_finite() && v.pos[1].is_finite() && v.dist.is_finite() && v.z.is_finite()));
         }
     }
 
@@ -1708,7 +1713,7 @@ mod tests {
         let (x, y) = Field::new(640.0, 480.0).to_screen(200.0, 100.0);
         let radius = from_fx(play.chart.radius);
         let circle = instances.iter().position(|v| v.kind == rsu_gfx::KIND_DISC && v.center == [x, y] && v.half == [radius, radius]).unwrap();
-        let body = instances.iter().rposition(|v| v.kind & 255 == rsu_gfx::KIND_BODY).unwrap();
+        let body = batch.slider_draws().last().unwrap().inst_pos;
         assert!(circle < body, "the earlier slider body must be drawn over the later circle");
     }
 

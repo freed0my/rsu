@@ -88,7 +88,6 @@ pub const KIND_GLYPH: u32 = 3;
 pub const KIND_CAPSULE: u32 = 4;
 pub const KIND_SPRITE: u32 = 5;
 pub const KIND_RRECT: u32 = 6;
-pub const KIND_BODY: u32 = 7;
 pub const KIND_SECTOR: u32 = 8;
 /// The textures a sprite can come from.
 pub const PAGE_ATLAS: u32 = 0;
@@ -120,9 +119,58 @@ pub struct Inst {
     pub uv: [u16; 4],
 }
 
-/// Which slider body the following `Batch::body` segments belong to.
+/// One vertex of a tessellated slider body mesh. Keep in sync with
+/// `slider.wgsl` and `create_slider_pipelines`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SliderVertex {
+    pub pos: [f32; 2],
+    /// Distance from the slider centreline in pixels (0 on the path, `r_mesh` at the rim).
+    pub dist: f32,
+    /// Precomputed NDC depth in (0, 1): highest on the centreline, lowest at the rim.
+    pub z: f32,
+}
+
+/// Push constants for `slider.wgsl`.
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct BodyId(u32);
+struct SliderPush {
+    track: [f32; 4],
+    border: [f32; 4],
+}
+
+/// One queued slider body draw interleaved into the `Batch` draw order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SliderDraw {
+    /// Instance count in `Batch` when this slider was emitted; all instances
+    /// before `inst_pos` draw underneath it, all from `inst_pos` onwards above it.
+    pub inst_pos: usize,
+    pub first_index: u32,
+    pub index_count: u32,
+    pub track: [f32; 4],
+    pub border: [f32; 4],
+}
+
+enum SliderStorage {
+    Mapped {
+        verts: *mut SliderVertex,
+        vert_cap: usize,
+        indices: *mut u32,
+        index_cap: usize,
+    },
+    Owned {
+        verts: Vec<SliderVertex>,
+        indices: Vec<u32>,
+    },
+}
+
+const BODY_SHADOW: f32 = 0.078125; // 1 - 59/64, matches slider.wgsl
+const MAX_SLIDER_VERTS: usize = 65_536;
+const MAX_SLIDER_INDICES: usize = 196_608;
+const MAX_SLIDERS_PER_FRAME: u32 = 2048;
+const SLIDER_LAYER: f32 = 1.0 / (MAX_SLIDERS_PER_FRAME as f32 + 2.0);
+/// Number of slices in a half-circle end cap (full circle = 2 * CAP_HALF_SIDES).
+const CAP_HALF_SIDES: usize = 18;
 
 /// Write cursor into a frame's mapped instance buffer: the per-frame arena.
 pub struct Batch {
@@ -131,6 +179,11 @@ pub struct Batch {
     cap: usize,
     clips: Vec<(std::ops::Range<usize>, [f32; 4])>,
     clipping: bool,
+    slider_storage: SliderStorage,
+    slider_vert_len: usize,
+    slider_index_len: usize,
+    slider_draws: Vec<SliderDraw>,
+    slider_pts: Vec<(f32, f32)>,
 }
 
 impl Batch {
@@ -141,7 +194,132 @@ impl Batch {
     /// `ptr` must be valid for writing `cap` instances for as long as the
     /// batch is used.
     pub unsafe fn over(ptr: *mut Inst, cap: usize) -> Batch {
-        Batch { ptr, len: 0, cap, clips: Vec::new(), clipping: false }
+        Batch {
+            ptr,
+            len: 0,
+            cap,
+            clips: Vec::new(),
+            clipping: false,
+            slider_storage: SliderStorage::Owned { verts: Vec::new(), indices: Vec::new() },
+            slider_vert_len: 0,
+            slider_index_len: 0,
+            slider_draws: Vec::new(),
+            slider_pts: Vec::new(),
+        }
+    }
+
+    unsafe fn mapped(
+        ptr: *mut Inst,
+        cap: usize,
+        verts: *mut SliderVertex,
+        vert_cap: usize,
+        indices: *mut u32,
+        index_cap: usize,
+    ) -> Batch {
+        Batch {
+            ptr,
+            len: 0,
+            cap,
+            clips: Vec::new(),
+            clipping: false,
+            slider_storage: SliderStorage::Mapped { verts, vert_cap, indices, index_cap },
+            slider_vert_len: 0,
+            slider_index_len: 0,
+            slider_draws: Vec::new(),
+            slider_pts: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        self.clips.clear();
+        self.slider_vert_len = 0;
+        self.slider_index_len = 0;
+        self.slider_draws.clear();
+        if let SliderStorage::Owned { verts, indices } = &mut self.slider_storage {
+            verts.clear();
+            indices.clear();
+        }
+    }
+
+    /// Slider body draws queued in this batch, in draw order.
+    pub fn slider_draws(&self) -> &[SliderDraw] {
+        &self.slider_draws
+    }
+
+    /// Tessellated slider body vertices emitted into this batch.
+    pub fn slider_vertices(&self) -> &[SliderVertex] {
+        match &self.slider_storage {
+            SliderStorage::Mapped { verts, .. } => unsafe { std::slice::from_raw_parts(*verts, self.slider_vert_len) },
+            SliderStorage::Owned { verts, .. } => verts,
+        }
+    }
+
+    /// Tessellated slider body indices emitted into this batch.
+    pub fn slider_indices(&self) -> &[u32] {
+        match &self.slider_storage {
+            SliderStorage::Mapped { indices, .. } => unsafe {
+                std::slice::from_raw_parts(*indices, self.slider_index_len)
+            },
+            SliderStorage::Owned { indices, .. } => indices,
+        }
+    }
+
+    #[inline]
+    fn push_slider_vertex(&mut self, v: SliderVertex) -> Option<u32> {
+        let idx = self.slider_vert_len;
+        match &mut self.slider_storage {
+            SliderStorage::Mapped { verts, vert_cap, .. } => {
+                if idx >= *vert_cap {
+                    return None;
+                }
+                // SAFETY: verts..verts+vert_cap is mapped GPU memory owned by this slot.
+                unsafe { verts.add(idx).write(v) };
+            }
+            SliderStorage::Owned { verts, .. } => {
+                if idx >= MAX_SLIDER_VERTS {
+                    return None;
+                }
+                verts.push(v);
+            }
+        }
+        self.slider_vert_len += 1;
+        Some(idx as u32)
+    }
+
+    #[inline]
+    fn push_slider_tri(&mut self, a: u32, b: u32, c: u32) -> bool {
+        let idx = self.slider_index_len;
+        match &mut self.slider_storage {
+            SliderStorage::Mapped { indices, index_cap, .. } => {
+                if idx + 3 > *index_cap {
+                    return false;
+                }
+                // SAFETY: indices..indices+index_cap is mapped GPU memory owned by this slot.
+                unsafe {
+                    indices.add(idx).write(a);
+                    indices.add(idx + 1).write(b);
+                    indices.add(idx + 2).write(c);
+                }
+            }
+            SliderStorage::Owned { indices, .. } => {
+                if idx + 3 > MAX_SLIDER_INDICES {
+                    return false;
+                }
+                indices.extend_from_slice(&[a, b, c]);
+            }
+        }
+        self.slider_index_len += 3;
+        true
+    }
+
+    fn truncate_slider(&mut self, vert_len: usize, index_len: usize) {
+        self.slider_vert_len = vert_len;
+        self.slider_index_len = index_len;
+        if let SliderStorage::Owned { verts, indices } = &mut self.slider_storage {
+            verts.truncate(vert_len);
+            indices.truncate(index_len);
+        }
     }
 
     /// Scissor the instances emitted by `draw` to pixel edges [left, top,
@@ -212,44 +390,255 @@ impl Batch {
         });
     }
 
-    /// Start of a slider body: the `body` capsules that follow, up to the
-    /// next call, are shaded as one shape (where they overlap, the one
-    /// nearer to its own centre line wins).
-    pub fn begin_body(&mut self) -> BodyId {
-        BodyId(self.len as u32)
-    }
-
-    /// One segment of a slider body, shaded the way osu!stable does it: a
-    /// border of `border`, then a gradient made from `track` (darker at the
-    /// edge, lighter in the middle). `r` is the hit circle radius; the
-    /// visible edge is a little inside it. `fade` (0..=255) is the body's
-    /// opacity. A body must be given twice, all segments with `depth_only`
-    /// set first and then all without: the first round settles which segment
-    /// owns each pixel, the second blends only that one, so a translucent
-    /// body is not darker where its segments overlap.
-    #[allow(clippy::too_many_arguments)]
-    pub fn body(
+    /// Tessellate and queue a complete slider body rendered by the dedicated
+    /// slider GPU pipeline. `points` is the screen-space polyline of the
+    /// visible path; `r` is the hit circle radius in pixels; `fade` (0..=255)
+    /// is the body's opacity.
+    pub fn slider_body(
         &mut self,
-        id: BodyId,
-        a: (f32, f32),
-        b: (f32, f32),
+        points: impl IntoIterator<Item = (f32, f32)>,
         r: f32,
         border: [u8; 3],
         track: [u8; 3],
         fade: u8,
-        depth_only: bool,
     ) {
-        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-        let w = |c: u8| c as u16 * 257;
-        self.push(Inst {
-            center: [(a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5],
-            half: [dx.hypot(dy) * 0.5 + r, r],
-            color: [track[0], track[1], track[2], fade],
-            kind: KIND_BODY,
-            p0: dy.atan2(dx),
-            p1: id.0,
-            uv: [w(border[0]), w(border[1]), w(border[2]), depth_only as u16],
+        if fade == 0 || !r.is_finite() || r <= 0.0 || self.slider_draws.len() >= MAX_SLIDERS_PER_FRAME as usize {
+            return;
+        }
+        self.slider_pts.clear();
+        for (x, y) in points {
+            if !x.is_finite() || !y.is_finite() {
+                continue;
+            }
+            if let Some(&(px, py)) = self.slider_pts.last() {
+                let (dx, dy) = (x - px, y - py);
+                if dx * dx + dy * dy < 1e-6 {
+                    continue;
+                }
+            }
+            // Collapse collinear interior points so straight sliders emit one segment.
+            while self.slider_pts.len() >= 2 {
+                let n = self.slider_pts.len();
+                let a = self.slider_pts[n - 2];
+                let b = self.slider_pts[n - 1];
+                let (abx, aby) = (b.0 - a.0, b.1 - a.1);
+                let (bcx, bcy) = (x - b.0, y - b.1);
+                let dot = abx * bcx + aby * bcy;
+                if dot <= 0.0 {
+                    break;
+                }
+                let (acx, acy) = (x - a.0, y - a.1);
+                let ac_len = acx.hypot(acy);
+                let cross = (abx * acy - aby * acx).abs();
+                if ac_len > 1e-6 && cross / ac_len < 0.05 {
+                    self.slider_pts.pop();
+                } else {
+                    break;
+                }
+            }
+            self.slider_pts.push((x, y));
+        }
+        if self.slider_pts.is_empty() {
+            return;
+        }
+
+        let start_vert = self.slider_vert_len;
+        let start_index = self.slider_index_len;
+        let slider_idx = self.slider_draws.len() as u32;
+        let base_z = (slider_idx as f32 + 1.0) * SLIDER_LAYER;
+        let z_center = base_z + 0.9 * SLIDER_LAYER;
+        let z_rim = base_z;
+        // Extend the mesh rim slightly beyond the visible AA edge so the 1 px
+        // antialiasing fringe always lies strictly inside the polygon even on
+        // the chords of a 36-gon cap.
+        let r_mesh = (r * (1.0 - BODY_SHADOW) + 1.0) * 1.006;
+
+        let ok = self.emit_slider_mesh(r_mesh, z_center, z_rim);
+        if !ok || self.slider_index_len == start_index {
+            self.truncate_slider(start_vert, start_index);
+            return;
+        }
+
+        let s = 1.0 / 255.0;
+        self.slider_draws.push(SliderDraw {
+            inst_pos: self.len,
+            first_index: start_index as u32,
+            index_count: (self.slider_index_len - start_index) as u32,
+            track: [track[0] as f32 * s, track[1] as f32 * s, track[2] as f32 * s, fade as f32 * s],
+            border: [border[0] as f32 * s, border[1] as f32 * s, border[2] as f32 * s, r],
         });
+    }
+
+    fn emit_slider_mesh(&mut self, r_mesh: f32, z_center: f32, z_rim: f32) -> bool {
+        use std::f32::consts::PI;
+        let n = self.slider_pts.len();
+        if n == 1 {
+            // Degenerate zero-length slider: one full-circle cone.
+            let p = self.slider_pts[0];
+            let Some(center) = self.push_slider_vertex(SliderVertex { pos: [p.0, p.1], dist: 0.0, z: z_center })
+            else {
+                return false;
+            };
+            let sides = CAP_HALF_SIDES * 2;
+            let first_rim = self.slider_vert_len as u32;
+            for i in 0..sides {
+                let a = (i as f32) * (2.0 * PI / sides as f32);
+                let (sn, cs) = a.sin_cos();
+                if self
+                    .push_slider_vertex(SliderVertex {
+                        pos: [p.0 + cs * r_mesh, p.1 + sn * r_mesh],
+                        dist: r_mesh,
+                        z: z_rim,
+                    })
+                    .is_none()
+                {
+                    return false;
+                }
+            }
+            for i in 0..sides as u32 {
+                let next = (i + 1) % sides as u32;
+                if !self.push_slider_tri(center, first_rim + i, first_rim + next) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // Helper to emit a fan sweeping from `u` through `v` by `sweep` radians.
+        let emit_fan = |this: &mut Self,
+                        origin: (f32, f32),
+                        center_idx: u32,
+                        u: (f32, f32),
+                        v: (f32, f32),
+                        sweep: f32,
+                        steps: usize|
+         -> bool {
+            let mut prev = None;
+            for step in 0..=steps {
+                let a = sweep * (step as f32 / steps as f32);
+                let (sn, cs) = a.sin_cos();
+                let ox = (u.0 * cs + v.0 * sn) * r_mesh;
+                let oy = (u.1 * cs + v.1 * sn) * r_mesh;
+                let Some(vi) = this.push_slider_vertex(SliderVertex {
+                    pos: [origin.0 + ox, origin.1 + oy],
+                    dist: r_mesh,
+                    z: z_rim,
+                }) else {
+                    return false;
+                };
+                if let Some(p_idx) = prev {
+                    if !this.push_slider_tri(center_idx, p_idx, vi) {
+                        return false;
+                    }
+                }
+                prev = Some(vi);
+            }
+            true
+        };
+
+        let mut prev_dir: Option<(f32, f32)> = None;
+        let mut prev_norm: Option<(f32, f32)> = None;
+        let mut first_dir = (1.0f32, 0.0f32);
+        let mut first_norm = (0.0f32, 1.0f32);
+        let mut first_center = 0u32;
+        let mut last_center = 0u32;
+
+        for i in 0..(n - 1) {
+            let a = self.slider_pts[i];
+            let b = self.slider_pts[i + 1];
+            let dx = b.0 - a.0;
+            let dy = b.1 - a.1;
+            let len = dx.hypot(dy);
+            if len < 1e-6 {
+                continue;
+            }
+            let dir = (dx / len, dy / len);
+            let norm = (-dir.1, dir.0);
+
+            // Two quads (4 triangles) for segment (a, b).
+            let Some(c0) = self.push_slider_vertex(SliderVertex { pos: [a.0, a.1], dist: 0.0, z: z_center }) else {
+                return false;
+            };
+            let Some(c1) = self.push_slider_vertex(SliderVertex { pos: [b.0, b.1], dist: 0.0, z: z_center }) else {
+                return false;
+            };
+            let Some(l0) = self.push_slider_vertex(SliderVertex {
+                pos: [a.0 + norm.0 * r_mesh, a.1 + norm.1 * r_mesh],
+                dist: r_mesh,
+                z: z_rim,
+            }) else {
+                return false;
+            };
+            let Some(l1) = self.push_slider_vertex(SliderVertex {
+                pos: [b.0 + norm.0 * r_mesh, b.1 + norm.1 * r_mesh],
+                dist: r_mesh,
+                z: z_rim,
+            }) else {
+                return false;
+            };
+            let Some(r0) = self.push_slider_vertex(SliderVertex {
+                pos: [a.0 - norm.0 * r_mesh, a.1 - norm.1 * r_mesh],
+                dist: r_mesh,
+                z: z_rim,
+            }) else {
+                return false;
+            };
+            let Some(r1) = self.push_slider_vertex(SliderVertex {
+                pos: [b.0 - norm.0 * r_mesh, b.1 - norm.1 * r_mesh],
+                dist: r_mesh,
+                z: z_rim,
+            }) else {
+                return false;
+            };
+
+            if !self.push_slider_tri(c0, c1, l1)
+                || !self.push_slider_tri(c0, l1, l0)
+                || !self.push_slider_tri(c0, r0, r1)
+                || !self.push_slider_tri(c0, r1, c1)
+            {
+                return false;
+            }
+
+            if prev_dir.is_none() {
+                first_dir = dir;
+                first_norm = norm;
+                first_center = c0;
+            } else if let (Some(d0), Some(n0)) = (prev_dir, prev_norm) {
+                // Round join on the convex (outer) side of the bend at `a`.
+                let cross = d0.0 * dir.1 - d0.1 * dir.0;
+                let dot = (d0.0 * dir.0 + d0.1 * dir.1).clamp(-1.0, 1.0);
+                let angle = dot.acos();
+                if angle > 1e-3 {
+                    let sign = if cross > 0.0 { -1.0 } else { 1.0 };
+                    let u = (n0.0 * sign, n0.1 * sign);
+                    let steps = ((angle / (PI / CAP_HALF_SIDES as f32)).ceil() as usize).max(1);
+                    if !emit_fan(self, a, c0, u, d0, angle, steps) {
+                        return false;
+                    }
+                }
+            }
+
+            prev_dir = Some(dir);
+            prev_norm = Some(norm);
+            last_center = c1;
+        }
+
+        let Some(last_dir) = prev_dir else {
+            return false;
+        };
+        let last_norm = prev_norm.unwrap();
+        let first_pt = self.slider_pts[0];
+        let last_pt = self.slider_pts[n - 1];
+
+        // Start cap: half-circle behind `first_pt`.
+        if !emit_fan(self, first_pt, first_center, first_norm, (-first_dir.0, -first_dir.1), PI, CAP_HALF_SIDES) {
+            return false;
+        }
+        // End cap: half-circle ahead of `last_pt`.
+        if !emit_fan(self, last_pt, last_center, last_norm, last_dir, PI, CAP_HALF_SIDES) {
+            return false;
+        }
+        true
     }
 
     /// A rectangle of the atlas centred on (cx, cy), tinted by `color` and
@@ -340,6 +729,8 @@ struct Slot {
     fence: vk::Fence,
     image_available: vk::Semaphore,
     instances: MappedBuffer,
+    slider_verts: MappedBuffer,
+    slider_indices: MappedBuffer,
     batch: Batch,
 }
 
@@ -374,7 +765,9 @@ pub struct Gfx {
     desc_set: vk::DescriptorSet,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
-    trail_pipeline: vk::Pipeline,
+    slider_layout: vk::PipelineLayout,
+    slider_depth_pipeline: vk::Pipeline,
+    slider_color_pipeline: vk::Pipeline,
     globals: MappedBuffer,
     slots: [Slot; SLOTS],
     slot: usize,
@@ -515,13 +908,38 @@ impl Gfx {
                 (MAX_INSTANCES * std::mem::size_of::<Inst>()) as u64,
                 vk::BufferUsageFlags::VERTEX_BUFFER,
             )?;
+            let slider_verts = create_mapped(
+                &instance,
+                &device,
+                pdev,
+                (MAX_SLIDER_VERTS * std::mem::size_of::<SliderVertex>()) as u64,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+            )?;
+            let slider_indices = create_mapped(
+                &instance,
+                &device,
+                pdev,
+                (MAX_SLIDER_INDICES * std::mem::size_of::<u32>()) as u64,
+                vk::BufferUsageFlags::INDEX_BUFFER,
+            )?;
             Ok(Slot {
                 cmd,
                 fence: device
                     .create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)?,
                 image_available: device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?,
-                batch: unsafe { Batch::over(instances.ptr.cast(), MAX_INSTANCES) },
+                batch: unsafe {
+                    Batch::mapped(
+                        instances.ptr.cast(),
+                        MAX_INSTANCES,
+                        slider_verts.ptr.cast(),
+                        MAX_SLIDER_VERTS,
+                        slider_indices.ptr.cast(),
+                        MAX_SLIDER_INDICES,
+                    )
+                },
                 instances,
+                slider_verts,
+                slider_indices,
             })
         };
         let slots = [make_slot(cmds[0])?, make_slot(cmds[1])?];
@@ -624,6 +1042,15 @@ impl Gfx {
         );
         let layout =
             device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts), None)?;
+        let push_ranges = [vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::FRAGMENT,
+            offset: 0,
+            size: std::mem::size_of::<SliderPush>() as u32,
+        }];
+        let slider_layout = device.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts).push_constant_ranges(&push_ranges),
+            None,
+        )?;
         // Built once, up front: no pipeline is ever compiled during play.
         let Some(depth_format) = DEPTH_FORMATS.into_iter().find(|&f| {
             instance
@@ -633,14 +1060,16 @@ impl Gfx {
         }) else {
             return err("no depth format");
         };
-        let pipeline = create_pipeline(&device, layout, format.format, depth_format, true)?;
-        let trail_pipeline = match create_pipeline(&device, layout, format.format, depth_format, false) {
-            Ok(pipeline) => pipeline,
-            Err(error) => {
-                device.destroy_pipeline(pipeline, None);
-                return Err(error);
-            }
-        };
+        let pipeline = create_pipeline(&device, layout, format.format, depth_format)?;
+        let (slider_depth_pipeline, slider_color_pipeline) =
+            match create_slider_pipelines(&device, slider_layout, format.format, depth_format) {
+                Ok(p) => p,
+                Err(error) => {
+                    device.destroy_pipeline(pipeline, None);
+                    device.destroy_pipeline_layout(slider_layout, None);
+                    return Err(error);
+                }
+            };
 
         let query_pool = if timestamp_bits == 64 {
             device.create_query_pool(
@@ -678,7 +1107,9 @@ impl Gfx {
             desc_set,
             layout,
             pipeline,
-            trail_pipeline,
+            slider_layout,
+            slider_depth_pipeline,
+            slider_color_pipeline,
             globals,
             slots,
             slot: 0,
@@ -965,8 +1396,7 @@ impl Gfx {
             Ok((index, suboptimal)) => {
                 self.image_index = index;
                 self.needs_recreate |= suboptimal;
-                slot.batch.len = 0;
-                slot.batch.clips.clear();
+                slot.batch.clear();
                 Ok(true)
             }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
@@ -1081,15 +1511,74 @@ impl Gfx {
             d.cmd_set_scissor(cb, 0, &[area]);
             d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[self.desc_set], &[]);
             d.cmd_bind_vertex_buffers(cb, 0, &[slot.instances.buffer], &[0]);
-            // Translucent trail quads must blend in instance order without
-            // writing depth, or their transparent areas erase older stamps.
-            let insts = std::slice::from_raw_parts(slot.batch.ptr, slot.batch.len);
-            let draw_range = |range: std::ops::Range<usize>| {
-                let base = range.start;
-                draw_runs(&insts[range], |trail, first, count| {
-                    d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, if trail { self.trail_pipeline } else { self.pipeline });
-                    d.cmd_draw(cb, 6, count as u32, 0, (base + first) as u32);
-                });
+            let inst_len = slot.batch.len;
+            let sliders = &slot.batch.slider_draws;
+            let mut slider_idx = 0usize;
+            let mut active_main = true;
+            let mut draw_range = |range: std::ops::Range<usize>| {
+                let mut cur = range.start;
+                while slider_idx < sliders.len() && sliders[slider_idx].inst_pos <= range.end {
+                    let s = sliders[slider_idx];
+                    if s.inst_pos > cur {
+                        if !active_main {
+                            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+                            d.cmd_bind_descriptor_sets(
+                                cb,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                self.layout,
+                                0,
+                                &[self.desc_set],
+                                &[],
+                            );
+                            d.cmd_bind_vertex_buffers(cb, 0, &[slot.instances.buffer], &[0]);
+                            active_main = true;
+                        }
+                        d.cmd_draw(cb, 6, (s.inst_pos - cur) as u32, 0, cur as u32);
+                        cur = s.inst_pos;
+                    }
+                    if active_main {
+                        d.cmd_bind_vertex_buffers(cb, 0, &[slot.slider_verts.buffer], &[0]);
+                        d.cmd_bind_index_buffer(cb, slot.slider_indices.buffer, 0, vk::IndexType::UINT32);
+                        d.cmd_bind_descriptor_sets(
+                            cb,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.slider_layout,
+                            0,
+                            &[self.desc_set],
+                            &[],
+                        );
+                        active_main = false;
+                    }
+                    // Pass 1: vertex-only depth prepass resolves overlapping segments in hardware.
+                    d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.slider_depth_pipeline);
+                    d.cmd_draw_indexed(cb, s.index_count, 1, s.first_index, 0, 0);
+                    // Pass 2: Early-Z colour pass shades each visible pixel at most once.
+                    d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.slider_color_pipeline);
+                    let push = SliderPush { track: s.track, border: s.border };
+                    let push_bytes = std::slice::from_raw_parts(
+                        (&push as *const SliderPush).cast::<u8>(),
+                        std::mem::size_of::<SliderPush>(),
+                    );
+                    d.cmd_push_constants(cb, self.slider_layout, vk::ShaderStageFlags::FRAGMENT, 0, push_bytes);
+                    d.cmd_draw_indexed(cb, s.index_count, 1, s.first_index, 0, 0);
+                    slider_idx += 1;
+                }
+                if range.end > cur {
+                    if !active_main {
+                        d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+                        d.cmd_bind_descriptor_sets(
+                            cb,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.layout,
+                            0,
+                            &[self.desc_set],
+                            &[],
+                        );
+                        d.cmd_bind_vertex_buffers(cb, 0, &[slot.instances.buffer], &[0]);
+                        active_main = true;
+                    }
+                    d.cmd_draw(cb, 6, (range.end - cur) as u32, 0, cur as u32);
+                }
             };
             let mut next = 0;
             for (range, [left, top, right, bottom]) in &slot.batch.clips {
@@ -1111,7 +1600,7 @@ impl Gfx {
                 }
                 next = range.end;
             }
-            draw_range(next..insts.len());
+            draw_range(next..inst_len);
             d.cmd_end_rendering(cb);
             let to_present = vk::ImageMemoryBarrier::default()
                 .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
@@ -1229,6 +1718,10 @@ impl Drop for Gfx {
                 d.destroy_semaphore(s.image_available, None);
                 d.destroy_buffer(s.instances.buffer, None);
                 d.free_memory(s.instances.memory, None);
+                d.destroy_buffer(s.slider_verts.buffer, None);
+                d.free_memory(s.slider_verts.memory, None);
+                d.destroy_buffer(s.slider_indices.buffer, None);
+                d.free_memory(s.slider_indices.memory, None);
             }
             if self.query_pool != vk::QueryPool::null() {
                 d.destroy_query_pool(self.query_pool, None);
@@ -1242,8 +1735,10 @@ impl Drop for Gfx {
             d.destroy_buffer(self.globals.buffer, None);
             d.free_memory(self.globals.memory, None);
             d.destroy_pipeline(self.pipeline, None);
-            d.destroy_pipeline(self.trail_pipeline, None);
+            d.destroy_pipeline(self.slider_depth_pipeline, None);
+            d.destroy_pipeline(self.slider_color_pipeline, None);
             d.destroy_pipeline_layout(self.layout, None);
+            d.destroy_pipeline_layout(self.slider_layout, None);
             d.destroy_descriptor_pool(self.desc_pool, None);
             d.destroy_descriptor_set_layout(self.set_layout, None);
             d.destroy_command_pool(self.pool, None);
@@ -1388,7 +1883,6 @@ unsafe fn create_pipeline(
     layout: vk::PipelineLayout,
     format: vk::Format,
     depth_format: vk::Format,
-    depth_write: bool,
 ) -> Result<vk::Pipeline, GfxError> {
     let spv = include_bytes!(concat!(env!("OUT_DIR"), "/shader.spv"));
     let code = ash::util::read_spv(&mut std::io::Cursor::new(&spv[..])).map_err(|e| GfxError(e.to_string()))?;
@@ -1435,13 +1929,11 @@ unsafe fn create_pipeline(
         .alpha_blend_op(vk::BlendOp::ADD)
         .color_write_mask(vk::ColorComponentFlags::RGBA)];
     let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
-    // Every instance lies above the ones before it (the shader derives its
-    // depth from the instance index), so depth never changes the drawing
-    // order; it only decides between overlapping slider body segments.
+    // Ordinary 2D primitives draw strictly in painter's order and never touch
+    // the depth buffer; only the dedicated slider pipelines use depth.
     let depth = vk::PipelineDepthStencilStateCreateInfo::default()
-        .depth_test_enable(true)
-        .depth_write_enable(depth_write)
-        .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
+        .depth_test_enable(false)
+        .depth_write_enable(false);
     let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
     let formats = [format];
@@ -1468,35 +1960,152 @@ unsafe fn create_pipeline(
     }
 }
 
-/// Partition the instance arena into normal draws and transparent trail
-/// draws. `first_instance` stays the index in the original batch so the
-/// shader's depth layers and late-latched cursor still line up.
-fn draw_runs(insts: &[Inst], mut draw: impl FnMut(bool, usize, usize)) {
-    let mut first = 0;
-    while first < insts.len() {
-        let trail = insts[first].kind & FLAG_TRAIL != 0;
-        let mut end = first + 1;
-        while end < insts.len() && (insts[end].kind & FLAG_TRAIL != 0) == trail {
-            end += 1;
-        }
-        draw(trail, first, end - first);
-        first = end;
+/// Build the two dedicated slider body pipelines:
+/// 1. Vertex-only depth prepass (`GREATER`, depth write on, no colour writes).
+/// 2. Early-Z colour pass (`GREATER_OR_EQUAL`, depth write off, premultiplied alpha).
+unsafe fn create_slider_pipelines(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    format: vk::Format,
+    depth_format: vk::Format,
+) -> Result<(vk::Pipeline, vk::Pipeline), GfxError> {
+    let spv = include_bytes!(concat!(env!("OUT_DIR"), "/slider.spv"));
+    let code = ash::util::read_spv(&mut std::io::Cursor::new(&spv[..])).map_err(|e| GfxError(e.to_string()))?;
+    let module = device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
+    let vs_stage =
+        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(module).name(c"vs");
+    let fs_stage =
+        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(module).name(c"fs");
+    let depth_stages = [vs_stage];
+    let color_stages = [vs_stage, fs_stage];
+
+    let bindings = [vk::VertexInputBindingDescription {
+        binding: 0,
+        stride: std::mem::size_of::<SliderVertex>() as u32,
+        input_rate: vk::VertexInputRate::VERTEX,
+    }];
+    let attr = |location, format, offset| vk::VertexInputAttributeDescription { location, binding: 0, format, offset };
+    let attrs = [
+        attr(0, vk::Format::R32G32_SFLOAT, 0),
+        attr(1, vk::Format::R32_SFLOAT, 8),
+        attr(2, vk::Format::R32_SFLOAT, 12),
+    ];
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&bindings)
+        .vertex_attribute_descriptions(&attrs);
+    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+    let raster = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .line_width(1.0);
+    let multisample =
+        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+    let formats = [format];
+    let mut rendering = vk::PipelineRenderingCreateInfo::default()
+        .color_attachment_formats(&formats)
+        .depth_attachment_format(depth_format);
+
+    let depth_only_blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
+        .blend_enable(false)
+        .color_write_mask(vk::ColorComponentFlags::empty())];
+    let depth_only_blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&depth_only_blend_attachments);
+    let depth_only_state = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(true)
+        .depth_compare_op(vk::CompareOp::GREATER);
+
+    let color_blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
+        .blend_enable(true)
+        .src_color_blend_factor(vk::BlendFactor::ONE)
+        .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .color_blend_op(vk::BlendOp::ADD)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .alpha_blend_op(vk::BlendOp::ADD)
+        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let color_blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&color_blend_attachments);
+    let color_depth_state = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(false)
+        .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
+
+    let depth_info = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&depth_stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&assembly)
+        .viewport_state(&viewport)
+        .rasterization_state(&raster)
+        .multisample_state(&multisample)
+        .color_blend_state(&depth_only_blend)
+        .depth_stencil_state(&depth_only_state)
+        .dynamic_state(&dynamic)
+        .layout(layout)
+        .push_next(&mut rendering);
+    let mut rendering2 = vk::PipelineRenderingCreateInfo::default()
+        .color_attachment_formats(&formats)
+        .depth_attachment_format(depth_format);
+    let color_info = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&color_stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&assembly)
+        .viewport_state(&viewport)
+        .rasterization_state(&raster)
+        .multisample_state(&multisample)
+        .color_blend_state(&color_blend)
+        .depth_stencil_state(&color_depth_state)
+        .dynamic_state(&dynamic)
+        .layout(layout)
+        .push_next(&mut rendering2);
+
+    let result = device.create_graphics_pipelines(vk::PipelineCache::null(), &[depth_info, color_info], None);
+    device.destroy_shader_module(module, None);
+    match result {
+        Ok(p) => Ok((p[0], p[1])),
+        Err((_, e)) => Err(e.into()),
     }
 }
 
 #[cfg(test)]
-mod trail_tests {
+mod slider_tests {
     use super::*;
 
     #[test]
-    fn trail_instances_get_a_depth_read_only_draw_between_ordinary_draws() {
-        let inst = |kind| Inst { center: [0.0; 2], half: [1.0; 2], color: [255; 4], kind, p0: 0.0, p1: 0, uv: [0; 4] };
-        let items = [inst(KIND_RECT), inst(KIND_SPRITE | FLAG_TRAIL), inst(KIND_SPRITE | FLAG_TRAIL), inst(KIND_SPRITE)];
-        let mut runs = Vec::new();
-        draw_runs(&items, |read_only, start, count| runs.push((read_only, start, count)));
-        assert_eq!(runs, [(false, 0, 1), (true, 1, 2), (false, 3, 1)]);
-        runs.clear();
-        draw_runs(&[], |read_only, start, count| runs.push((read_only, start, count)));
-        assert!(runs.is_empty());
+    fn collinear_slider_collapses_to_single_segment_plus_caps() {
+        let mut storage = vec![std::mem::MaybeUninit::<Inst>::uninit(); 16];
+        let mut batch = unsafe { Batch::over(storage.as_mut_ptr().cast(), storage.len()) };
+        batch.slider_body([(0.0, 0.0), (50.0, 0.0), (100.0, 0.0), (150.0, 0.0)], 20.0, [255; 3], [100; 3], 255);
+        assert_eq!(batch.slider_draws().len(), 1);
+        // 4 triangles for the single segment + 2 * CAP_HALF_SIDES cap triangles.
+        let expected_tris = 4 + 2 * CAP_HALF_SIDES;
+        assert_eq!(batch.slider_draws()[0].index_count as usize, expected_tris * 3);
+    }
+
+    #[test]
+    fn degenerate_slider_emits_full_cone_with_finite_vertices() {
+        let mut storage = vec![std::mem::MaybeUninit::<Inst>::uninit(); 16];
+        let mut batch = unsafe { Batch::over(storage.as_mut_ptr().cast(), storage.len()) };
+        batch.slider_body([(100.0, 200.0), (100.0, 200.0)], 25.0, [255; 3], [80; 3], 200);
+        assert_eq!(batch.slider_draws().len(), 1);
+        assert_eq!(batch.slider_draws()[0].index_count as usize, CAP_HALF_SIDES * 2 * 3);
+        assert!(batch
+            .slider_vertices()
+            .iter()
+            .all(|v| v.pos[0].is_finite() && v.pos[1].is_finite() && v.dist.is_finite() && v.z.is_finite()));
+    }
+
+    #[test]
+    fn later_sliders_receive_strictly_higher_depth_layers() {
+        let mut storage = vec![std::mem::MaybeUninit::<Inst>::uninit(); 16];
+        let mut batch = unsafe { Batch::over(storage.as_mut_ptr().cast(), storage.len()) };
+        batch.slider_body([(0.0, 0.0), (100.0, 0.0)], 20.0, [255; 3], [100; 3], 255);
+        let first_end = batch.slider_vertices().len();
+        batch.slider_body([(0.0, 0.0), (100.0, 0.0)], 20.0, [255; 3], [100; 3], 255);
+        let verts = batch.slider_vertices();
+        let max_first = verts[..first_end].iter().map(|v| v.z).fold(0.0f32, f32::max);
+        let min_second = verts[first_end..].iter().map(|v| v.z).fold(1.0f32, f32::min);
+        assert!(min_second > max_first, "second slider min z {min_second} must exceed first slider max z {max_first}");
     }
 }
