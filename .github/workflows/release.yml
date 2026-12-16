@@ -1,0 +1,110 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Git tag to build and attach assets to'
+        required: true
+        default: 'v0.1.0-pre.1'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x64
+            bin: rsu
+          - os: windows-latest
+            platform: windows-x64
+            bin: rsu.exe
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config clang libclang-dev \
+            libpipewire-0.3-dev libspa-0.2-dev \
+            libwayland-dev libxcb1-dev
+
+      - name: Build release binary
+        run: cargo build --locked --release -p rsu --bin rsu
+
+      - name: Package archive (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist
+          cp target/release/rsu dist/rsu
+          cp LICENSE dist/LICENSE
+          (cd dist && zip -6 "rsu-${TAG}-${{ matrix.platform }}.zip" rsu LICENSE && unzip -t "rsu-${TAG}-${{ matrix.platform }}.zip")
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path target/release/rsu.exe, LICENSE -DestinationPath "dist/rsu-$env:TAG-${{ matrix.platform }}.zip" -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rsu-${{ matrix.platform }}
+          path: dist/rsu-*.zip
+
+  publish:
+    name: Publish release assets
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum rsu-*.zip > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create or update GitHub Release
+        working-directory: dist
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" rsu-*.zip SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            extra=()
+            if [[ "$TAG" == *-* ]]; then
+              extra+=(--prerelease)
+            fi
+            gh release create "$TAG" rsu-*.zip SHA256SUMS \
+              --repo "$GITHUB_REPOSITORY" \
+              --draft "${extra[@]}" \
+              --title "rsu! $TAG" \
+              --generate-notes
+          fi
