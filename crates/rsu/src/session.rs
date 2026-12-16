@@ -422,8 +422,8 @@ pub fn finish_play(play: &Play, save_as: Option<&Path>, file_stem: &str) -> Outc
         return outcome;
     }
 
-    if play.practice.is_active() || play.mods & (mods::SUDDEN_DEATH | mods::SPUN_OUT) != 0 {
-        println!("  practice, SD/PF or SO: result and replay are not saved");
+    if play.practice_used || play.practice.is_active() || play.mods & (mods::SUDDEN_DEATH | mods::SPUN_OUT) != 0 {
+        println!("  practice, scrubbing/checkpoint, SD/PF or SO: result and replay are not saved");
         return outcome;
     }
 

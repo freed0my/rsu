@@ -32,6 +32,154 @@ pub enum BrowserAction {
     ShowScore(usize),
 }
 
+/// How local scores in the scoreboard are ordered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScoreSort {
+    #[default]
+    Score,
+    Pp,
+    Accuracy,
+    Combo,
+    Date,
+}
+
+impl ScoreSort {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Score => Self::Pp,
+            Self::Pp => Self::Accuracy,
+            Self::Accuracy => Self::Combo,
+            Self::Combo => Self::Date,
+            Self::Date => Self::Score,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Score => "Sort: Score",
+            Self::Pp => "Sort: PP",
+            Self::Accuracy => "Sort: Acc",
+            Self::Combo => "Sort: Combo",
+            Self::Date => "Sort: Date",
+        }
+    }
+}
+
+/// Fast star rating lookup for a score on `map` without any file I/O.
+fn map_stars_for_score(map: &MapInfo, score: &Score) -> f32 {
+    let raw = if score.rate_pct == 0 {
+        map.stars[rsu_formats::osudb::star_slot(score.mods)]
+    } else {
+        rsu_formats::osudb::stars_at(&map.stars, score.mods, mods::speed_with(score.mods, score.rate_pct))
+    };
+    if raw > 0.0 {
+        return raw;
+    }
+    if map.stars[0] <= 0.0 {
+        return 0.0;
+    }
+    let speed = mods::speed_with(score.mods, score.rate_pct) as f32;
+    let mut s = map.stars[0] * speed.powf(0.5);
+    if score.mods & mods::HARD_ROCK != 0 {
+        s *= 1.08;
+    } else if score.mods & mods::EASY != 0 {
+        s *= 0.85;
+    }
+    s
+}
+
+/// Lightweight, pure PP estimate for sorting and displaying score cards in
+/// the song browser without reading `.osu` files during rendering.
+fn estimated_score_pp(stars: f32, od: f32, ar: f32, max_combo: u32, score: &Score) -> f32 {
+    if !stars.is_finite() || stars <= 0.0 {
+        return 0.0;
+    }
+    let s = &score.summary;
+    let total_hits = s.n300 + s.n100 + s.n50 + s.miss;
+    if total_hits == 0 {
+        return 0.0;
+    }
+
+    let acc = s.accuracy().clamp(0.0, 1.0);
+    let hits_f = total_hits as f64;
+    let speed = mods::speed_with(score.mods, score.rate_pct).max(0.25);
+
+    let mod_scale = if score.mods & mods::HARD_ROCK != 0 {
+        1.4_f64
+    } else if score.mods & mods::EASY != 0 {
+        0.5_f64
+    } else {
+        1.0_f64
+    };
+    let base_od = (od as f64 * mod_scale).clamp(0.0, 10.0);
+    let hit_window_300 = (79.5 - 6.0 * base_od) / speed;
+    let eff_od = ((79.5 - hit_window_300) / 6.0).clamp(0.0, 11.0);
+
+    let base_ar = (ar as f64 * mod_scale).clamp(0.0, 10.0);
+    let preempt_ms = if base_ar < 5.0 {
+        1800.0 - 120.0 * base_ar
+    } else {
+        1200.0 - 150.0 * (base_ar - 5.0)
+    } / speed;
+    let eff_ar = if preempt_ms > 1200.0 {
+        (1800.0 - preempt_ms) / 120.0
+    } else {
+        5.0 + (1200.0 - preempt_ms) / 150.0
+    }
+    .clamp(0.0, 11.0);
+
+    let length_bonus = 0.95 + 0.4 * (hits_f / 2000.0).min(1.0);
+    let miss_penalty = 0.97_f64.powi(s.miss.min(500) as i32);
+    let combo_cap = max_combo.max(s.max_combo).max(1) as f64;
+    let combo_scale = (s.max_combo as f64 / combo_cap).clamp(0.0, 1.0).powf(0.8);
+    let ar_bonus = if eff_ar > 10.33 {
+        1.0 + 0.3 * (eff_ar - 10.33)
+    } else if eff_ar < 8.0 {
+        1.0 + 0.01 * (8.0 - eff_ar)
+    } else {
+        1.0
+    };
+
+    let aim_speed = (stars as f64).powf(2.65)
+        * 2.4
+        * length_bonus
+        * miss_penalty
+        * combo_scale
+        * ar_bonus
+        * (0.5 + acc * 0.5)
+        * (0.98 + eff_od * eff_od / 2500.0);
+    let acc_pp = 1.52163_f64.powf(eff_od) * acc.powi(24) * 2.83 * (hits_f / 1000.0).min(1.15).powf(0.3);
+
+    let mut mult = 1.0_f64;
+    if score.mods & mods::NO_FAIL != 0 {
+        mult *= (0.90 - 0.02 * s.miss as f64).max(0.75);
+    }
+    if score.mods & mods::SPUN_OUT != 0 {
+        mult *= 0.95;
+    }
+    if score.mods & mods::HIDDEN != 0 {
+        mult *= 1.0 + 0.04 * (12.0 - eff_ar).max(0.0);
+    }
+    if score.mods & mods::FLASHLIGHT != 0 {
+        mult *= 1.08;
+    }
+
+    let total = (aim_speed.powf(1.1) + acc_pp.powf(1.1)).powf(1.0 / 1.1) * mult;
+    if total.is_finite() && total > 0.0 { total as f32 } else { 0.0 }
+}
+
+/// Live bounding rectangles of the main Song Select regions for the Layout Editor.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LayoutPreviewRects {
+    pub map_list: Rect,
+    pub scoreboard: Rect,
+    pub metadata: Rect,
+    pub search: Rect,
+    pub filters: Rect,
+    pub bottom_bar: Rect,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sort {
     Artist,
@@ -290,6 +438,7 @@ pub struct Browser {
     scores: Vec<Score>,
     /// The scores of the selected map, as indices into `scores`.
     shown_scores: Vec<u32>,
+    pub score_sort: ScoreSort,
     query: String,
     pub sort: Sort,
     /// A sort that was asked for and is carried out between frames.
@@ -321,7 +470,9 @@ pub struct Browser {
     rows: [Row; 40],
     rows_len: usize,
     anims: [RowAnim; 48],
-    layout: Layout,
+    geom: Layout,
+    pub layout: crate::config::SongSelectLayout,
+    layout_reanchor: bool,
     sort_open: bool,
     random: u64,
     /// Maps the player went on from with "next song", newest last.
@@ -337,6 +488,9 @@ pub struct Browser {
     hovered_row: Option<u32>,
     pressed_row: Option<u32>,
     pub ticks: u32,
+    pub draw_background: bool,
+    pub anim_x_push: bool,
+    pub anim_y_curve: bool,
 }
 
 impl Browser {
@@ -357,6 +511,7 @@ impl Browser {
             matches: Vec::new(),
             scores: Vec::new(),
             shown_scores: Vec::with_capacity(SCORES_SHOWN),
+            score_sort: ScoreSort::default(),
             query: String::with_capacity(QUERY_MAX),
             sort,
             resort: false,
@@ -378,7 +533,9 @@ impl Browser {
             rows: [Row::default(); 40],
             rows_len: 0,
             anims: [RowAnim::default(); 48],
-            layout: Layout::default(),
+            geom: Layout::default(),
+            layout: crate::config::SongSelectLayout::default(),
+            layout_reanchor: false,
             sort_open: false,
             random: (0x9e37_79b9_7f4a_7c15 ^ rsu_rt::clock::now_ns()).max(1),
             history: Vec::new(),
@@ -389,6 +546,23 @@ impl Browser {
             hovered_row: None,
             pressed_row: None,
             ticks: 0,
+            draw_background: true,
+            anim_x_push: true,
+            anim_y_curve: true,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn apply_settings(&mut self, s: &crate::config::McOsuSettings) {
+        self.draw_background = s.draw_songbrowser_background;
+        self.anim_x_push = s.songbrowser_button_anim_x_push;
+        self.anim_y_curve = s.songbrowser_button_anim_y_curve;
+        let prev = self.layout;
+        self.layout = s.layout;
+        if prev.row_height_scale != self.layout.row_height_scale
+            || prev.row_gap_scale != self.layout.row_gap_scale
+        {
+            self.layout_reanchor = true;
         }
     }
 
@@ -568,10 +742,11 @@ impl Browser {
     }
 
     fn refilter(&mut self, now_ns: u64) {
-        // Every word of the query has to appear somewhere in the map's
-        // text. Nothing here allocates: the vectors have room for all.
+        // Every word of the query has to match the map: either as a numeric
+        // McOsu filter operator (e.g. `ar>9`, `bpm>=180`, `length<120`) or as
+        // a substring of the map's text. Nothing here allocates.
         for (m, hit) in self.maps.iter().zip(&mut self.matches) {
-            *hit = self.query.split_whitespace().all(|w| m.haystack.contains(w));
+            *hit = self.query.split_whitespace().all(|w| matches_search_token(m, w));
         }
         self.order.clear();
         for &s in &self.sorted {
@@ -624,12 +799,63 @@ impl Browser {
                 }
             }
             self.changed_ns = now_ns;
-            self.shown_scores.clear();
-            let md5 = self.maps[map as usize].md5;
-            let found = self.scores.iter().enumerate().filter(|(_, s)| s.md5 == md5).map(|(i, _)| i as u32);
-            self.shown_scores.extend(found.take(SCORES_SHOWN));
-            self.score_scroll.jump(0.0);
+            self.rebuild_shown_scores();
         }
+    }
+
+    pub fn set_score_sort(&mut self, sort: ScoreSort) {
+        if self.score_sort != sort {
+            self.score_sort = sort;
+            self.rebuild_shown_scores();
+        }
+    }
+
+    fn rebuild_shown_scores(&mut self) {
+        self.shown_scores.clear();
+        let Some(map) = self.selected else {
+            self.score_scroll.jump(0.0);
+            return;
+        };
+        let md5 = self.maps[map as usize].md5;
+        for (i, s) in self.scores.iter().enumerate() {
+            if s.md5 == md5 {
+                self.shown_scores.push(i as u32);
+            }
+        }
+        let map_info = &self.maps[map as usize];
+        let map_max_combo = (map_info.circles + map_info.sliders * 2 + map_info.spinners).max(map_info.objects);
+        let scores = &self.scores;
+        let mode = self.score_sort;
+        self.shown_scores.sort_by(|&ai, &bi| {
+            let (a, b) = (&scores[ai as usize], &scores[bi as usize]);
+            let ord = match mode {
+                ScoreSort::Score => b.summary.score.cmp(&a.summary.score),
+                ScoreSort::Pp => {
+                    let pp_a = estimated_score_pp(
+                        map_stars_for_score(map_info, a),
+                        map_info.od,
+                        map_info.ar,
+                        map_max_combo,
+                        a,
+                    );
+                    let pp_b = estimated_score_pp(
+                        map_stars_for_score(map_info, b),
+                        map_info.od,
+                        map_info.ar,
+                        map_max_combo,
+                        b,
+                    );
+                    pp_b.total_cmp(&pp_a)
+                }
+                ScoreSort::Accuracy => b.summary.accuracy().total_cmp(&a.summary.accuracy()),
+                ScoreSort::Combo => b.summary.max_combo.cmp(&a.summary.max_combo),
+                ScoreSort::Date => b.unix_time.cmp(&a.unix_time),
+            };
+            ord.then_with(|| b.summary.score.cmp(&a.summary.score))
+                .then_with(|| b.unix_time.cmp(&a.unix_time))
+        });
+        self.shown_scores.truncate(SCORES_SHOWN);
+        self.score_scroll.jump(0.0);
     }
 
     /// Open a set on its hardest difficulty, as McOsu does.
@@ -648,16 +874,17 @@ impl Browser {
 
     /// Distance from the top of the list to button `child` of entry `at`.
     fn row_y(&self, opened: Option<(usize, usize)>, at: usize, child: usize) -> f32 {
-        let pitch = self.layout.pitch;
+        let pitch = self.geom.pitch;
+        let air = 0.1 * self.layout.row_gap_scale.clamp(0.0, 2.0) * pitch;
         match opened {
-            Some((open, _)) if at == open => (at + child) as f32 * pitch + (child + 1) as f32 * 0.1 * pitch,
-            Some((open, n)) if at > open => (at + n - 1) as f32 * pitch + (n + 1) as f32 * 0.1 * pitch,
+            Some((open, _)) if at == open => (at + child) as f32 * pitch + (child + 1) as f32 * air,
+            Some((open, n)) if at > open => (at + n - 1) as f32 * pitch + (n + 1) as f32 * air,
             _ => at as f32 * pitch,
         }
     }
 
     fn content_height(&self, opened: Option<(usize, usize)>) -> f32 {
-        let view = self.layout.view.h;
+        let view = self.geom.view.h;
         view * 0.25 + self.row_y(opened, self.entries.len(), 0) + view * 0.5
     }
 
@@ -672,8 +899,8 @@ impl Browser {
         };
         let set = self.entries[at];
         let child = self.children(set).position(|m| Some(m) == self.selected).unwrap_or(0);
-        let view = self.layout.view.h;
-        let target = view * 0.25 + self.row_y(opened, at, child) + self.layout.pitch * 0.5 - view * 0.5;
+        let view = self.geom.view.h;
+        let target = view * 0.25 + self.row_y(opened, at, child) + self.geom.pitch * 0.5 - view * 0.5;
         let target = target.clamp(0.0, (self.content_height(opened) - view).max(0.0));
         if at_once {
             self.scroll.jump(target);
@@ -870,19 +1097,32 @@ impl Browser {
         // does not resize the list, its hitboxes, or the score rows.
         let (iw, ih) = (699.0, 103.0);
         let scale = m.image_scale(iw, ih, 64.0);
-        let image = ((iw * scale).floor(), (ih * scale).floor());
-        let inset = ((9.0 * scale).floor(), (9.0 * scale).floor());
+        let base_body_h = (ih * scale).floor() - 2.0 * (9.0 * scale).floor();
+        let rw = self.layout.list_width_scale.clamp(0.6, 1.5);
+        let rh = self.layout.row_height_scale.clamp(0.6, 1.8);
+        let gap_scale = self.layout.row_gap_scale.clamp(0.0, 2.0);
+        let image = ((iw * scale * rw).floor(), (ih * scale * rh).floor());
+        let inset = ((9.0 * scale * rw).floor(), (9.0 * scale * rh).floor());
         let body = (image.0 - 2.0 * inset.0, image.1 - 2.0 * inset.1);
+        let pitch = (body.1 + (gap_scale - 1.0) * body.1 * 0.15).max(body.1 * 0.85);
 
         let px = m.px(ui::FONT_SUBTITLE);
         let info_h = (margin + ui::cap(px) * 1.25 + 4.0 * ui::cap(px * 0.78) * 1.9 + margin).max(m.h * 0.15);
-        let left_w = (m.w * 0.265 + margin).floor();
+        let base_left_w = (m.w * 0.265 + margin).floor();
+        let left_w = (base_left_w * self.layout.scores_width_scale.clamp(0.6, 1.6))
+            .floor()
+            .min((m.w * 0.55).floor());
         let bar = Rect::new(m.w * 0.378, 0.0, m.w * (1.0 - 0.378), (m.h * 0.075).floor());
         let bottom_h = (m.h * 0.116).floor();
+        let bottom_reserve = if self.layout.show_bottom_buttons { bottom_h } else { 0.0 };
         let view_x = left_w + 1.0 + margin;
 
-        let score_h = (body.1 * 0.62).floor();
-        let scores = Rect::new(0.0, info_h, left_w, (m.h - bottom_h - info_h).max(0.0));
+        let score_density = self.layout.scores_density.clamp(0.7, 1.5);
+        let score_h = (base_body_h * 0.62 / score_density).floor().max(m.px(20.0));
+        let scores_top = if self.layout.show_metadata { info_h } else { margin };
+        let avail_scores_h = (m.h - bottom_reserve - scores_top).max(0.0);
+        let scores_h = (avail_scores_h * self.layout.scores_height_scale.clamp(0.5, 1.5)).min(avail_scores_h);
+        let scores = Rect::new(0.0, scores_top, left_w, scores_h);
 
         // The bottom bar: the way back on the left, then the buttons where
         // osu! has them (224 pixels in on a 1024x768 screen, 92 apart).
@@ -912,8 +1152,8 @@ impl Browser {
         let sort = Rect::new(tabs.x + (n - 1.0) * tab_w, dropdown_y, tab_w, tabs.h);
         // Like McOsu, start the list just under the tabs. Search is painted
         // over the list instead of reserving a second header.
-        let view_y = tabs.y + tabs.h + 2.0;
-        let view = Rect::new(view_x, view_y, m.w - view_x, (m.h - bottom_h - view_y).max(0.0));
+        let view_y = if self.layout.show_filters { tabs.y + tabs.h + 2.0 } else { margin };
+        let view = Rect::new(view_x, view_y, (m.w - view_x).max(0.0), (m.h - bottom_reserve - view_y).max(0.0));
         Layout {
             margin,
             left_w,
@@ -924,7 +1164,7 @@ impl Browser {
             image,
             body,
             inset,
-            pitch: body.1,
+            pitch,
             scores,
             score_h,
             back,
@@ -935,22 +1175,71 @@ impl Browser {
         }
     }
 
+    /// Exact live region rectangles for the Layout Editor overlay.
+    #[allow(dead_code)]
+    pub fn layout_rects(&self, m: &Metrics, skin: &Skin) -> LayoutPreviewRects {
+        let lay = self.compute_layout(m, skin);
+        let search = self.search_rect(m, &lay);
+        let filters_x = lay.tabs.x.min(lay.group.x);
+        let filters_y = lay.group.y.min(lay.sort.y);
+        let filters_r = (lay.tabs.x + lay.tabs.w).max(lay.sort.x + lay.sort.w);
+        let filters_b = lay.tabs.y + lay.tabs.h;
+        let filters = Rect::new(
+            filters_x,
+            filters_y,
+            (filters_r - filters_x).max(0.0),
+            (filters_b - filters_y).max(0.0),
+        );
+        LayoutPreviewRects {
+            map_list: lay.view,
+            scoreboard: lay.scores,
+            metadata: Rect::new(0.0, 0.0, lay.left_w, lay.info_h),
+            search,
+            filters,
+            bottom_bar: Rect::new(0.0, m.h - lay.bottom_h, m.w, lay.bottom_h),
+        }
+    }
+
+    fn score_sort_pill(&self, m: &Metrics, lay: &Layout) -> Rect {
+        let area = lay.scores;
+        let pad = m.px(5.0);
+        let h = m.px(22.0).min((area.h * 0.25).max(0.0));
+        Rect::new(area.x + pad, area.y + pad, (area.w - 2.0 * pad).max(0.0), h)
+    }
+
+    fn score_list_rect(&self, m: &Metrics, lay: &Layout) -> Rect {
+        let area = lay.scores;
+        if self.shown_scores.is_empty() {
+            return area;
+        }
+        let pill = self.score_sort_pill(m, lay);
+        let top = pill.y + pill.h + m.px(4.0);
+        Rect::new(area.x, top, area.w, (area.y + area.h - top).max(0.0))
+    }
+
     /// One frame of the browser: scrolling, the pointer, the keys.
     pub fn update(&mut self, input: &Input, m: &Metrics, skin: &Skin) -> BrowserAction {
-        let before = self.layout.view;
-        self.layout = self.compute_layout(m, skin);
-        if before != self.layout.view {
+        let before_view = self.geom.view;
+        let before_pitch = self.geom.pitch;
+        self.geom = self.compute_layout(m, skin);
+        if before_view != self.geom.view
+            || (before_pitch - self.geom.pitch).abs() > f32::EPSILON
+            || std::mem::take(&mut self.layout_reanchor)
+        {
             self.pressed_row = None;
             self.centre_selection(true);
         }
-        let lay = self.layout;
+        let lay = self.geom;
         let now = input.now_ns;
         let mut action = BrowserAction::None;
         self.backdrop_age += input.dt;
 
-        // The sort menu, while open, takes every click.
+        // The sort/group menus, while open, take every click (when filters are visible).
         let mut input = *input;
-        if self.group_menu {
+        if !self.layout.show_filters {
+            self.group_menu = false;
+            self.sort_open = false;
+        } else if self.group_menu {
             if input.pressed {
                 for (i, group) in Group::ALL.into_iter().enumerate() {
                     if input.over(lay.group_item(i)) {
@@ -997,35 +1286,55 @@ impl Browser {
         }
 
         // The bars lie over the list and take the clicks that land on them.
-        let on_bars = input.y >= m.h - lay.bottom_h || input.over(lay.bar) || input.x < lay.left_w;
-        if input.pressed && input.y >= m.h - lay.bottom_h {
-            if input.over(lay.back) {
-                action = BrowserAction::Back;
-            } else if input.over(lay.nav[1]) {
-                action = BrowserAction::Mods;
-            } else if input.over(lay.nav[2]) {
-                if self.shift {
-                    self.previous_random(now);
-                } else {
-                    self.select_random(now);
+        let on_bottom = self.layout.show_bottom_buttons && input.y >= m.h - lay.bottom_h;
+        let on_top_bar = self.layout.show_filters && input.over(lay.bar);
+        let on_left = (self.layout.show_metadata && input.x < lay.left_w && input.y < lay.info_h)
+            || (self.layout.show_scores && input.over(lay.scores));
+        let on_bars = on_bottom || on_top_bar || on_left;
+        if self.layout.show_bottom_buttons {
+            if input.pressed && input.y >= m.h - lay.bottom_h {
+                if input.over(lay.back) {
+                    action = BrowserAction::Back;
+                } else if input.over(lay.nav[1]) {
+                    action = BrowserAction::Mods;
+                } else if input.over(lay.nav[2]) {
+                    if self.shift {
+                        self.previous_random(now);
+                    } else {
+                        self.select_random(now);
+                    }
+                } else if input.over(lay.nav[3]) {
+                    action = BrowserAction::Options;
                 }
-            } else if input.over(lay.nav[3]) {
-                action = BrowserAction::Options;
             }
-        }
-        ui::approach(&mut self.back_hover, input.over(lay.back) as u8 as f32, input.dt, 0.15);
-        for (hover, r) in self.hovered_nav.iter_mut().zip(lay.nav) {
-            ui::approach(hover, (input.y >= m.h - lay.bottom_h && input.over(r)) as u8 as f32, input.dt, 0.15);
+            ui::approach(&mut self.back_hover, input.over(lay.back) as u8 as f32, input.dt, 0.15);
+            for (hover, r) in self.hovered_nav.iter_mut().zip(lay.nav) {
+                ui::approach(hover, (input.y >= m.h - lay.bottom_h && input.over(r)) as u8 as f32, input.dt, 0.15);
+            }
+        } else {
+            ui::approach(&mut self.back_hover, 0.0, input.dt, 0.15);
+            for hover in &mut self.hovered_nav {
+                ui::approach(hover, 0.0, input.dt, 0.15);
+            }
         }
 
         // Scores.
-        let score_content = self.shown_scores.len() as f32 * lay.score_h + m.px(10.0);
         let slop = m.px(12.0);
-        if self.score_scroll.update(&input, lay.scores, score_content, lay.scores.h, lay.score_h, slop) {
-            let row = ((input.y - lay.scores.y - m.px(5.0) + self.score_scroll.pos) / lay.score_h).floor();
-            if row >= 0.0 && input.over(lay.scores) {
-                if let Some(&score) = self.shown_scores.get(row as usize) {
-                    action = BrowserAction::ShowScore(score as usize);
+        if self.layout.show_scores {
+            let pill = self.score_sort_pill(m, &lay);
+            if !self.shown_scores.is_empty() && input.clicked(pill) {
+                self.set_score_sort(self.score_sort.next());
+                input.pressed = false;
+            } else {
+                let score_area = self.score_list_rect(m, &lay);
+                let score_content = self.shown_scores.len() as f32 * lay.score_h + m.px(10.0);
+                if self.score_scroll.update(&input, score_area, score_content, score_area.h, lay.score_h, slop) {
+                    let row = ((input.y - score_area.y + self.score_scroll.pos) / lay.score_h).floor();
+                    if row >= 0.0 && input.over(score_area) {
+                        if let Some(&score) = self.shown_scores.get(row as usize) {
+                            action = BrowserAction::ShowScore(score as usize);
+                        }
+                    }
                 }
             }
         }
@@ -1120,7 +1429,7 @@ impl Browser {
     /// Work out which buttons are on screen and where, and move what is
     /// animated about them on by a frame.
     fn place_rows(&mut self, input: &Input, opened: Option<(usize, usize)>, area: Rect) -> Option<Row> {
-        let lay = self.layout;
+        let lay = self.geom;
         let top = lay.view.y + lay.view.h * 0.25 - self.scroll.pos;
         self.rows_len = 0;
         for a in &mut self.anims {
@@ -1170,18 +1479,24 @@ impl Browser {
         // middle of the list, come out further under the pointer, and the
         // opened set stands out from the rest.
         let view = lay.view;
-        let min_offset = view.w * (0.035 + 0.075) + (view.w - lay.body.0 * 0.85).max(0.0);
+        let curve_offset = if self.anim_y_curve { 0.035 } else { 0.0 };
+        let push_offset = if self.anim_x_push {
+            0.075 * self.layout.selected_offset_scale.clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        let min_offset = view.w * (curve_offset + push_offset) + (view.w - lay.body.0 * 0.85).max(0.0);
         let rect = |row: Row, anim: RowAnim| {
             let y = row.rect.y + lay.body.1 * 0.125 * anim.away;
-            let middle = if view.h > 0.0 {
+            let middle = if curve_offset > 0.0 && view.h > 0.0 {
                 1.0 - ((y + lay.body.1 * 0.5 - view.centre().1) / (view.h * 0.5)).abs().min(1.0)
             } else {
                 0.0
             };
             // McOsu offsets every child of an expanded set, but only the
             // selected row when difficulties are listed independently.
-            let pushed = if row.child || row.selected { 0.075 } else { 0.0 };
-            let x = min_offset - view.w * (0.035 * middle + 0.075 * anim.hover + pushed);
+            let pushed = if push_offset > 0.0 && (row.child || row.selected) { push_offset } else { 0.0 };
+            let x = min_offset - view.w * (curve_offset * middle + 0.075 * anim.hover + pushed);
             // The carousel positions the image canvas, not its hitbox.
             let x = x.clamp(0.0, (view.w - lay.body.0 * 0.15).max(0.0));
             Rect::new((view.x + x).floor() + lay.inset.0, y.floor(), lay.body.0, lay.body.1)
@@ -1234,23 +1549,29 @@ impl Browser {
     }
 
     pub fn draw(&mut self, batch: &mut Batch, m: &Metrics, skin: &Skin, backdrop: &Backdrop, now_ns: u64, show_top: bool, show_bottom: bool) {
-        let lay = self.layout;
+        let lay = self.geom;
         // The background of the selected map, a little darkened as McOsu
         // has it, fading in.
-        let fade = 1.0 - (1.0 - (self.backdrop_age / 0.25).clamp(0.0, 1.0)).powi(2);
-        backdrop.draw(batch, m, [0x99, 0x99, 0x99, (255.0 * fade) as u8]);
+        if self.draw_background {
+            let fade = 1.0 - (1.0 - (self.backdrop_age / 0.25).clamp(0.0, 1.0)).powi(2);
+            backdrop.draw(batch, m, [0x99, 0x99, 0x99, (255.0 * fade) as u8]);
+        }
 
         let clip = |r: Rect| [r.x, r.y, r.x + r.w, r.y + r.h];
-        batch.clipped(clip(lay.scores), |batch| self.draw_scores(batch, m, skin));
+        if self.layout.show_scores {
+            self.draw_scores(batch, m, skin);
+        }
         batch.clipped(clip(lay.view), |batch| {
             for row in &self.rows[..self.rows_len] {
                 self.draw_row(batch, m, skin, *row);
             }
-            self.draw_search(batch, m);
+            if self.layout.show_search {
+                self.draw_search(batch, m);
+            }
         });
 
         // The top: a dark band behind the map details and the sort bar.
-        if show_top {
+        if show_top && (self.layout.show_metadata || self.layout.show_filters) {
             match skin.menu.top.filter(|s| s.visible()) {
                 Some(top) => {
                     let scale = (m.w / top.w).max((lay.info_h * 1.05) / top.h);
@@ -1258,19 +1579,27 @@ impl Browser {
                 }
                 None if skin.menu.top.is_some() => {}
                 None => {
-                    batch.rect(0.0, 0.0, lay.left_w, lay.info_h, [0, 0, 0, 200]);
-                    batch.rect(lay.left_w, 0.0, m.w - lay.left_w, lay.bar.h, [0, 0, 0, 200]);
-                    batch.rect(0.0, lay.info_h, lay.left_w, m.px(2.0), [255, 255, 255, 40]);
-                    batch.rect(lay.left_w, lay.bar.h, m.w - lay.left_w, m.px(2.0), [255, 255, 255, 40]);
+                    if self.layout.show_metadata {
+                        batch.rect(0.0, 0.0, lay.left_w, lay.info_h, [0, 0, 0, 200]);
+                        batch.rect(0.0, lay.info_h, lay.left_w, m.px(2.0), [255, 255, 255, 40]);
+                    }
+                    if self.layout.show_filters {
+                        batch.rect(lay.left_w, 0.0, m.w - lay.left_w, lay.bar.h, [0, 0, 0, 200]);
+                        batch.rect(lay.left_w, lay.bar.h, m.w - lay.left_w, m.px(2.0), [255, 255, 255, 40]);
+                    }
                 }
             }
         }
-        self.draw_info(batch, m);
-        self.draw_sort(batch, m);
-        self.draw_group(batch, m);
+        if self.layout.show_metadata {
+            self.draw_info(batch, m);
+        }
+        if self.layout.show_filters {
+            self.draw_sort(batch, m);
+            self.draw_group(batch, m);
+        }
 
         // The bottom bar.
-        if show_bottom {
+        if show_bottom && self.layout.show_bottom_buttons {
             batch.rect(0.0, m.h - lay.bottom_h + m.px(10.0), m.w, lay.bottom_h, ui::BLACK);
             match skin.menu.bottom.filter(|s| s.visible()) {
                 Some(bottom) => bottom.draw_in(batch, 0.0, m.h - lay.bottom_h, m.w, lay.bottom_h, ui::WHITE),
@@ -1281,36 +1610,38 @@ impl Browser {
                 }
             }
         }
-        draw_back(batch, m, skin, lay.back, self.back_hover);
-        let labels = ["Mode", "Mods", "Random", "Options"];
-        for i in 1..4 {
-            let (r, hover) = (lay.nav[i], self.hovered_nav[i]);
-            match skin.menu.selection[i].filter(|s| s.visible()) {
-                Some(s) => {
-                    s.draw_in(batch, r.x, r.y, r.w, r.h, ui::WHITE);
-                    if let Some(over) = skin.menu.selection_over[i].filter(|s| s.visible()) {
-                        let unit = m.h / 768.0;
-                        let (w, h) = (over.w * unit, over.h * unit);
-                        over.draw_in(batch, r.x, m.h - h, w, h, ui::alpha(ui::WHITE, hover));
+        if self.layout.show_bottom_buttons {
+            draw_back(batch, m, skin, lay.back, self.back_hover);
+            let labels = ["Mode", "Mods", "Random", "Options"];
+            for i in 1..4 {
+                let (r, hover) = (lay.nav[i], self.hovered_nav[i]);
+                match skin.menu.selection[i].filter(|s| s.visible()) {
+                    Some(s) => {
+                        s.draw_in(batch, r.x, r.y, r.w, r.h, ui::WHITE);
+                        if let Some(over) = skin.menu.selection_over[i].filter(|s| s.visible()) {
+                            let unit = m.h / 768.0;
+                            let (w, h) = (over.w * unit, over.h * unit);
+                            over.draw_in(batch, r.x, m.h - h, w, h, ui::alpha(ui::WHITE, hover));
+                        }
                     }
-                }
-                None if skin.menu.selection[i].is_some() => {}
-                None => {
-                    let dim = 1.0;
-                    let body = Rect::new(r.x + m.px(3.0), r.y + r.h * 0.2, r.w - m.px(6.0), r.h * 0.8 + m.px(4.0));
-                    batch.rrect(body.x, body.y, body.w, body.h, m.px(4.0), [40, 40, 48, 255]);
-                    let tint = [[150, 150, 160], [255, 102, 170], [102, 204, 102], [102, 170, 255]][i];
-                    batch.rrect(body.x, body.y, body.w, m.px(4.0), m.px(2.0), ui::rgb(tint, dim * (0.6 + 0.4 * hover)));
-                    let px = m.px(ui::FONT_DEFAULT) * 0.95;
-                    let (cx, cy) = body.centre();
-                    ui::centred(
-                        batch,
-                        cx,
-                        cy - m.px(2.0),
-                        px,
-                        ui::alpha(ui::WHITE, dim * (0.75 + 0.25 * hover)),
-                        labels[i],
-                    );
+                    None if skin.menu.selection[i].is_some() => {}
+                    None => {
+                        let dim = 1.0;
+                        let body = Rect::new(r.x + m.px(3.0), r.y + r.h * 0.2, r.w - m.px(6.0), r.h * 0.8 + m.px(4.0));
+                        batch.rrect(body.x, body.y, body.w, body.h, m.px(4.0), [40, 40, 48, 255]);
+                        let tint = [[150, 150, 160], [255, 102, 170], [102, 204, 102], [102, 170, 255]][i];
+                        batch.rrect(body.x, body.y, body.w, m.px(4.0), m.px(2.0), ui::rgb(tint, dim * (0.6 + 0.4 * hover)));
+                        let px = m.px(ui::FONT_DEFAULT) * 0.95;
+                        let (cx, cy) = body.centre();
+                        ui::centred(
+                            batch,
+                            cx,
+                            cy - m.px(2.0),
+                            px,
+                            ui::alpha(ui::WHITE, dim * (0.75 + 0.25 * hover)),
+                            labels[i],
+                        );
+                    }
                 }
             }
         }
@@ -1363,7 +1694,7 @@ impl Browser {
     }
 
     fn draw_row(&self, batch: &mut Batch, m: &Metrics, skin: &Skin, row: Row) {
-        let lay = self.layout;
+        let lay = self.geom;
         let r = row.rect;
         if let Some(g) = row.heading {
             let back = [60, 170, 110, 240];
@@ -1415,9 +1746,11 @@ impl Browser {
         let title_px = ui::em_for(r.h * 0.20);
         let sub_px = ui::em_for(r.h * 0.125);
         ui::text(batch, x, r.y + r.h * 0.085, title_px, ui::rgb(ink, faint), ui::fit(title_px, &map.title, width));
-        let mut line = StackStr::<160>::new();
-        let _ = write!(line, "{} // {}", map.artist, map.creator);
-        ui::text(batch, x, r.y + r.h * 0.375, sub_px, ui::rgb(ink, faint), ui::fit(sub_px, line.as_str(), width));
+        if self.layout.show_secondary_meta {
+            let mut line = StackStr::<160>::new();
+            let _ = write!(line, "{} // {}", map.artist, map.creator);
+            ui::text(batch, x, r.y + r.h * 0.375, sub_px, ui::rgb(ink, faint), ui::fit(sub_px, line.as_str(), width));
+        }
         if row.set.is_some() {
             return;
         }
@@ -1427,7 +1760,7 @@ impl Browser {
         // Stars: whole ones, a smaller last one for the fraction, and
         // faint ones up to ten.
         let stars = map.stars[0];
-        if stars > 0.0 {
+        if self.layout.show_stars && stars > 0.0 {
             let star_w = r.h * 0.2;
             let whole = (stars as usize).min(25);
             let part = (stars - whole as f32).clamp(0.0, 1.0).max(0.5);
@@ -1457,7 +1790,7 @@ impl Browser {
 
     /// The details of the selected map, in the top left corner.
     fn draw_info(&self, batch: &mut Batch, m: &Metrics) {
-        let lay = self.layout;
+        let lay = self.geom;
         let Some(map) = self.selected_map() else {
             return;
         };
@@ -1529,8 +1862,7 @@ impl Browser {
         ui::cap(m.px(ui::FONT_SUBTITLE)) * 1.8
     }
 
-    fn draw_search(&self, batch: &mut Batch, m: &Metrics) {
-        let lay = self.layout;
+    fn search_rect(&self, m: &Metrics, lay: &Layout) -> Rect {
         let px = m.px(ui::FONT_SUBTITLE);
         let line_h = Self::search_line_h(m);
         let typed = !self.query.is_empty();
@@ -1542,9 +1874,22 @@ impl Browser {
             + line_h;
         let width = width.min(lay.view.w.max(0.0));
         let right = lay.view.x + lay.view.w;
-        let (x, y) = (right - width, lay.view.y);
         let lines = if typed { 2.6 } else { 1.7 };
-        batch.rrect(x, y, width, line_h * lines, m.px(4.0), [0, 0, 0, if typed { 100 } else { 30 }]);
+        Rect::new(right - width, lay.view.y, width, line_h * lines)
+    }
+
+    fn draw_search(&self, batch: &mut Batch, m: &Metrics) {
+        let lay = self.geom;
+        let px = m.px(ui::FONT_SUBTITLE);
+        let line_h = Self::search_line_h(m);
+        let typed = !self.query.is_empty();
+        let hint = "Type to search!";
+        let shown: &str = if typed { &self.query } else { hint };
+        let label = "Search: ";
+        let r = self.search_rect(m, &lay);
+        let right = lay.view.x + lay.view.w;
+        let (x, y) = (r.x, r.y);
+        batch.rrect(x, y, r.w, r.h, m.px(4.0), [0, 0, 0, if typed { 100 } else { 30 }]);
         let tx = x + line_h * 0.5;
         let end = ui::shadowed(batch, tx, y + line_h * 0.45, px, [0, 255, 0, 255], label);
         ui::shadowed(batch, end, y + line_h * 0.45, px, ui::WHITE, ui::fit(px, shown, right - end - line_h * 0.5));
@@ -1567,7 +1912,7 @@ impl Browser {
     }
 
     fn draw_sort(&self, batch: &mut Batch, m: &Metrics) {
-        let lay = self.layout;
+        let lay = self.geom;
         let px = m.px(ui::FONT_DEFAULT);
         let r = lay.sort;
         let label = "Sort:";
@@ -1597,7 +1942,7 @@ impl Browser {
     /// "Group:" and its choice in the bar; opened, the choices lie in a row
     /// under the bar, the current one green.
     fn draw_group(&self, batch: &mut Batch, m: &Metrics) {
-        let lay = self.layout;
+        let lay = self.geom;
         let px = m.px(ui::FONT_DEFAULT);
         let r = lay.group;
         let label = "Group:";
@@ -1633,70 +1978,106 @@ impl Browser {
 
     /// The scores set on the selected map, best first.
     fn draw_scores(&self, batch: &mut Batch, m: &Metrics, skin: &Skin) {
-        let lay = self.layout;
+        let lay = self.geom;
         let area = lay.scores;
         if self.selected.is_none() {
             return;
         }
+        let clip_rect = |r: Rect| [r.x, r.y, r.x + r.w, r.y + r.h];
         if self.shown_scores.is_empty() {
-            let px = m.px(ui::FONT_SUBTITLE);
-            let (w, h) = (area.w * 0.9, lay.score_h * 0.9);
-            let (x, y) = (area.x + (area.w - w) * 0.5, area.y + area.h * 0.3 - h * 0.5);
-            batch.rrect(x, y, w, h, m.px(4.0), [0, 0, 0, 120]);
-            ui::centred(batch, x + w * 0.5, y + h * 0.5, px, [220, 220, 220, 255], "No records set!");
+            batch.clipped(clip_rect(area), |batch| {
+                let px = m.px(ui::FONT_SUBTITLE);
+                let (w, h) = (area.w * 0.9, lay.score_h * 0.9);
+                let (x, y) = (area.x + (area.w - w) * 0.5, area.y + area.h * 0.3 - h * 0.5);
+                batch.rrect(x, y, w, h, m.px(4.0), [0, 0, 0, 120]);
+                ui::centred(batch, x + w * 0.5, y + h * 0.5, px, [220, 220, 220, 255], "No records set!");
+            });
             return;
         }
+        let pill = self.score_sort_pill(m, &lay);
+        if pill.h > 1.0 && pill.w > 1.0 {
+            batch.clipped(clip_rect(area), |batch| {
+                batch.rrect(pill.x, pill.y, pill.w, pill.h, m.px(4.0), [18, 22, 30, 190]);
+                batch.frame(pill.x, pill.y, pill.w, pill.h, m.px(4.0), 1.0, [255, 255, 255, 90]);
+                let px = m.px(ui::FONT_DEFAULT) * 0.85;
+                ui::centred(batch, pill.x + pill.w * 0.5, pill.y + pill.h * 0.5, px, [160, 235, 255, 255], self.score_sort.label());
+            });
+        }
+        let list_area = self.score_list_rect(m, &lay);
         let unix_now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let pad = m.px(5.0);
         let mut line = StackStr::<96>::new();
-        for (i, &index) in self.shown_scores.iter().enumerate() {
-            let y = area.y + pad + i as f32 * lay.score_h - self.score_scroll.pos;
-            if y + lay.score_h < area.y || y > area.y + area.h {
-                continue;
-            }
-            let score = &self.scores[index as usize];
-            let s = &score.summary;
-            let r = Rect::new(area.x + pad, y, area.w - pad, lay.score_h - m.px(3.0));
-            batch.rrect(r.x, r.y, r.w, r.h, m.px(4.0), [0, 0, 0, 150]);
-            // The grade, as the skin draws it or as a letter.
-            let grade = graded(s, score.mods);
-            let gx = r.x + r.h * 0.55;
-            match skin.menu.grades_small[grade_index(grade)].filter(|g| g.visible()) {
-                Some(g) => g.draw(batch, gx, r.y + r.h * 0.5, (r.h * 0.6 / g.h).min(r.h * 0.9 / g.w), ui::WHITE),
-                None if skin.menu.grades_small[grade_index(grade)].is_some() => {}
-                None => ui::centred(batch, gx, r.y + r.h * 0.5, r.h * 0.6, grade_colour(grade), grade_letters(grade)),
-            }
-            let tx = r.x + r.h * 1.15;
-            let (big, small) = (ui::em_for(r.h * 0.26), ui::em_for(r.h * 0.2));
-            line.clear();
-            let name = if score.player.is_empty() { "Player" } else { score.player.as_str() };
-            let _ = write!(line, "#{} {name}", i + 1);
-            ui::shadowed(batch, tx, r.y + r.h * 0.14, big, ui::WHITE, ui::fit(big, line.as_str(), r.w * 0.5));
-            line.clear();
-            let _ = write!(line, "Score: ");
-            grouped(&mut line, s.score);
-            let _ = write!(line, " ({}x)", s.max_combo);
-            ui::shadowed(batch, tx, r.y + r.h * 0.58, small, ui::WHITE, line.as_str());
-            // On the right: when, the mods, the accuracy.
-            let right = r.x + r.w - m.px(8.0);
-            line.clear();
-            scores::ago(score.unix_time, unix_now as i64, &mut line);
-            ui::right_aligned(batch, right, r.y + r.h * 0.1, small * 0.85, [200, 200, 200, 255], line.as_str());
-            if score.stable || score.mods != 0 || score.rate_pct != 0 {
-                let mut names = rsu_formats::osr::mod_names(score.mods);
-                if score.stable {
-                    if !names.is_empty() { names.push(' '); }
-                    names.push_str("Classic");
+        batch.clipped(clip_rect(list_area), |batch| {
+            for (i, &index) in self.shown_scores.iter().enumerate() {
+                let y = list_area.y + i as f32 * lay.score_h - self.score_scroll.pos;
+                if y + lay.score_h < list_area.y || y > list_area.y + list_area.h {
+                    continue;
                 }
-                if score.rate_pct != 0 {
-                    let _ = write!(names, " {}x", score.rate_pct as f32 / 100.0);
+                let score = &self.scores[index as usize];
+                let s = &score.summary;
+                let r = Rect::new(list_area.x + pad, y, (list_area.w - pad).max(0.0), (lay.score_h - m.px(3.0)).max(1.0));
+                batch.rrect(r.x, r.y, r.w, r.h, m.px(4.0), [0, 0, 0, 150]);
+                // The grade, as the skin draws it or as a letter.
+                let grade = graded(s, score.mods);
+                let gx = r.x + r.h * 0.55;
+                match skin.menu.grades_small[grade_index(grade)].filter(|g| g.visible()) {
+                    Some(g) => g.draw(batch, gx, r.y + r.h * 0.5, (r.h * 0.6 / g.h).min(r.h * 0.9 / g.w), ui::WHITE),
+                    None if skin.menu.grades_small[grade_index(grade)].is_some() => {}
+                    None => ui::centred(batch, gx, r.y + r.h * 0.5, r.h * 0.6, grade_colour(grade), grade_letters(grade)),
                 }
-                ui::right_aligned(batch, right, r.y + r.h * 0.4, small * 0.85, [255, 200, 80, 255], names.trim());
+                let tx = r.x + r.h * 1.15;
+                let (big, small) = (ui::em_for(r.h * 0.26), ui::em_for(r.h * 0.2));
+                line.clear();
+                let name = if score.player.is_empty() { "Player" } else { score.player.as_str() };
+                let _ = write!(line, "#{} {name}", i + 1);
+                ui::shadowed(batch, tx, r.y + r.h * 0.14, big, ui::WHITE, ui::fit(big, line.as_str(), r.w * 0.5));
+                line.clear();
+                let _ = write!(line, "Score: ");
+                grouped(&mut line, s.score);
+                let _ = write!(line, " ({}x)", s.max_combo);
+                ui::shadowed(batch, tx, r.y + r.h * 0.58, small, ui::WHITE, line.as_str());
+                // On the right: when, the mods, the accuracy.
+                let right = r.x + r.w - m.px(8.0);
+                line.clear();
+                scores::ago(score.unix_time, unix_now as i64, &mut line);
+                ui::right_aligned(batch, right, r.y + r.h * 0.1, small * 0.85, [200, 200, 200, 255], line.as_str());
+                if score.stable || score.mods != 0 || score.rate_pct != 0 {
+                    let mut names = rsu_formats::osr::mod_names(score.mods);
+                    if score.stable {
+                        if !names.is_empty() { names.push(' '); }
+                        names.push_str("Classic");
+                    }
+                    if score.rate_pct != 0 {
+                        let _ = write!(names, " {}x", score.rate_pct as f32 / 100.0);
+                    }
+                    ui::right_aligned(batch, right, r.y + r.h * 0.4, small * 0.85, [255, 200, 80, 255], names.trim());
+                }
+                let acc_y = r.y + r.h * 0.68;
+                line.clear();
+                let _ = write!(line, "{:.2}%", s.accuracy() * 100.0);
+                let acc_w = ui::text_width(small * 0.85, line.as_str());
+                ui::right_aligned(batch, right, acc_y, small * 0.85, [255, 230, 120, 255], line.as_str());
+                if let Some(map) = self.selected_map() {
+                    let stars = map_stars_for_score(map, score);
+                    if stars > 0.0 {
+                        let map_max_combo = (map.circles + map.sliders * 2 + map.spinners).max(map.objects);
+                        let pp = estimated_score_pp(stars, map.od, map.ar, map_max_combo, score);
+                        if pp > 0.0 {
+                            line.clear();
+                            let _ = write!(line, "{:.0}pp", pp);
+                            ui::right_aligned(
+                                batch,
+                                right - acc_w - m.px(8.0),
+                                acc_y,
+                                small * 0.85,
+                                [130, 225, 255, 255],
+                                line.as_str(),
+                            );
+                        }
+                    }
+                }
             }
-            line.clear();
-            let _ = write!(line, "{:.2}%", s.accuracy() * 100.0);
-            ui::right_aligned(batch, right, r.y + r.h * 0.68, small * 0.85, [255, 230, 120, 255], line.as_str());
-        }
+        });
     }
 }
 
@@ -1735,6 +2116,88 @@ pub fn grouped(out: &mut impl Write, n: u64) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FilterKey {
+    Ar,
+    Cs,
+    Od,
+    Hp,
+    Stars,
+    Bpm,
+    Length,
+}
+
+#[derive(Clone, Copy)]
+enum FilterOp {
+    Gt,
+    Ge,
+    Lt,
+    Le,
+    Eq,
+}
+
+fn parse_numeric_filter(token: &str) -> Option<(FilterKey, FilterOp, f32)> {
+    let op_idx = token.bytes().position(|b| matches!(b, b'<' | b'>' | b'='))?;
+    let key_str = &token[..op_idx];
+    let rest = &token[op_idx..];
+    let (op, val_str) = if let Some(v) = rest.strip_prefix(">=") {
+        (FilterOp::Ge, v)
+    } else if let Some(v) = rest.strip_prefix("<=") {
+        (FilterOp::Le, v)
+    } else if let Some(v) = rest.strip_prefix("==") {
+        (FilterOp::Eq, v)
+    } else if let Some(v) = rest.strip_prefix('>') {
+        (FilterOp::Gt, v)
+    } else if let Some(v) = rest.strip_prefix('<') {
+        (FilterOp::Lt, v)
+    } else if let Some(v) = rest.strip_prefix('=') {
+        (FilterOp::Eq, v)
+    } else {
+        return None;
+    };
+    let value = val_str.parse::<f32>().ok().filter(|v| v.is_finite())?;
+    let key = if key_str.eq_ignore_ascii_case("ar") {
+        FilterKey::Ar
+    } else if key_str.eq_ignore_ascii_case("cs") {
+        FilterKey::Cs
+    } else if key_str.eq_ignore_ascii_case("od") {
+        FilterKey::Od
+    } else if key_str.eq_ignore_ascii_case("hp") {
+        FilterKey::Hp
+    } else if key_str.eq_ignore_ascii_case("stars") || key_str.eq_ignore_ascii_case("star") {
+        FilterKey::Stars
+    } else if key_str.eq_ignore_ascii_case("bpm") {
+        FilterKey::Bpm
+    } else if key_str.eq_ignore_ascii_case("length") || key_str.eq_ignore_ascii_case("len") {
+        FilterKey::Length
+    } else {
+        return None;
+    };
+    Some((key, op, value))
+}
+
+fn matches_search_token(m: &MapInfo, token: &str) -> bool {
+    if let Some((key, op, target)) = parse_numeric_filter(token) {
+        let actual = match key {
+            FilterKey::Ar => m.ar,
+            FilterKey::Cs => m.cs,
+            FilterKey::Od => m.od,
+            FilterKey::Hp => m.hp,
+            FilterKey::Stars => m.stars[0],
+            FilterKey::Bpm => m.bpm[2],
+            FilterKey::Length => m.length_ms as f32 / 1000.0,
+        };
+        return match op {
+            FilterOp::Gt => actual > target,
+            FilterOp::Ge => actual >= target - 1e-4,
+            FilterOp::Lt => actual < target,
+            FilterOp::Le => actual <= target + 1e-4,
+            FilterOp::Eq => (actual - target).abs() <= 1e-3,
+        };
+    }
+    m.haystack.contains(token)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1769,7 +2232,7 @@ mod tests {
         ];
         library::group(&mut maps);
         let mut b = Browser::new(None, Sort::Artist);
-        b.layout = b.compute_layout(&Metrics::new(1920.0, 1080.0), &Skin::default());
+        b.geom = b.compute_layout(&Metrics::new(1920.0, 1080.0), &Skin::default());
         b.set_library(Library { maps, scores: Vec::new(), collections: Vec::new() });
         b
     }
@@ -1841,18 +2304,18 @@ mod tests {
             let mut b = browser();
             let skin = Skin::default();
             b.update(&input(&[]), &m, &skin);
-            let lay = b.layout;
+            let lay = b.geom;
             assert_eq!(lay.view.y, lay.tabs.y + lay.tabs.h + 2.0);
             assert!(lay.view.y + lay.view.h <= h - lay.bottom_h);
             let selected = b.selected;
             assert_eq!(b.selected_map().unwrap().title, "Ghost Rule");
             b.update(&Input { text: "ghost", ..input(&[]) }, &m, &skin);
             assert_eq!(b.query, "ghost");
-            assert_eq!(b.layout.view, lay.view);
+            assert_eq!(b.geom.view, lay.view);
             assert_eq!(b.selected, selected);
             assert_eq!(b.update(&input(&[ui::KEY_ESC]), &m, &skin), BrowserAction::None);
             assert!(b.query.is_empty());
-            assert_eq!(b.layout.view, lay.view);
+            assert_eq!(b.geom.view, lay.view);
             assert_eq!(b.selected, selected);
         }
     }
@@ -1862,7 +2325,7 @@ mod tests {
         let mut b = browser();
         for (w, h) in [(960.0, 720.0), (1280.0, 720.0), (1920.0, 1080.0)] {
             b.update(&input(&[]), &Metrics::new(w, h), &Skin::default());
-            let lay = b.layout;
+            let lay = b.geom;
             for (dropdown, i) in [(lay.group, 1), (lay.sort, 3)] {
                 let tab = lay.tab(i);
                 assert!((dropdown.x - tab.x).abs() < 0.01, "{w}x{h}: dropdown must align with tab {i}");
@@ -1881,12 +2344,12 @@ mod tests {
             let m = Metrics::new(w, h);
             b.update(&idle, &m, &skin);
             assert_eq!(b.selected, selected, "resize must keep the same difficulty");
-            let view = b.layout.view;
+            let view = b.geom.view;
             for row in &b.rows[..b.rows_len] {
                 let fraction = (2.0 * (row.rect.centre().1 - view.centre().1).abs() / view.h).min(1.0);
                 let forward = if row.child || row.selected { 0.075 } else { 0.0 };
                 let x = (view.w - row.rect.w * 0.85).max(0.0) + view.w * (0.075 + 0.035 * fraction - forward);
-                let expected = view.x + x.clamp(0.0, (view.w - row.rect.w * 0.15).max(0.0)) + b.layout.inset.0;
+                let expected = view.x + x.clamp(0.0, (view.w - row.rect.w * 0.15).max(0.0)) + b.geom.inset.0;
                 assert!((row.rect.x - expected).abs() <= 1.1, "{w}x{h} {row:?}: expected x={expected}");
             }
             assert!(b.rows[..b.rows_len].iter().any(|r| r.child && !r.selected));
@@ -1925,7 +2388,7 @@ mod tests {
         let idle = Input { dt: 0.0, ..input(&[]) };
         b.update(&idle, &m, &skin);
         b.update(&Input { text: "freedom", ..idle }, &m, &skin);
-        let lay = b.layout;
+        let lay = b.geom;
         let top = lay.tabs.y + lay.tabs.h + 2.0;
         let x = m.w - m.px(12.0);
         let wheel = Input { x, y: top + 4.0, dt: 0.05, scroll: -1.0, ..idle };
@@ -1958,7 +2421,7 @@ mod tests {
         let mut b = browser();
         let skin = Skin::default();
         b.update(&input(&[]), &m, &skin);
-        assert_eq!(b.layout.scores.y, b.layout.info_h);
+        assert_eq!(b.geom.scores.y, b.geom.info_h);
     }
 
     #[test]
@@ -1972,7 +2435,7 @@ mod tests {
         let mut batch = unsafe { Batch::over(store.as_mut_ptr().cast(), store.len()) };
         b.draw(&mut batch, &m, &skin, &Backdrop::default(), 0, true, true);
         let shapes = unsafe { std::slice::from_raw_parts(store.as_ptr().cast::<rsu_gfx::Inst>(), batch.len()) };
-        let (x, y) = b.layout.back.centre();
+        let (x, y) = b.geom.back.centre();
         assert!(shapes.iter().any(|shape| shape.color == [238, 51, 153, 255]
             && (shape.center[0] - x).abs() < shape.half[0]
             && (shape.center[1] - y).abs() < shape.half[1]), "Back must remain visible");
@@ -2066,8 +2529,8 @@ mod tests {
                 skin.menu.button = Some(crate::skin::Sprite { w, h, ..Default::default() });
                 assert_eq!(plain.update(&idle, &m, &skin), BrowserAction::None);
                 let layout = plain.compute_layout(&m, &default);
-                assert_eq!(plain.layout.pitch, layout.pitch, "asset size {w} x {h}");
-                assert_eq!(plain.layout.score_h, layout.score_h);
+                assert_eq!(plain.geom.pitch, layout.pitch, "asset size {w} x {h}");
+                assert_eq!(plain.geom.score_h, layout.score_h);
                 assert_eq!(selected_rect(&plain), rect);
                 assert_eq!(version(&plain), "FOUR DIMENSIONS");
                 assert_eq!(plain.query, "freedom");
@@ -2196,7 +2659,7 @@ mod tests {
     fn the_opened_set_takes_a_row_per_difficulty_with_a_little_air() {
         let mut b = browser();
         press(&mut b, ui::KEY_RIGHT);
-        let (opened, pitch) = (b.opened(), b.layout.pitch);
+        let (opened, pitch) = (b.opened(), b.geom.pitch);
         assert_eq!(opened, Some((1, 1)));
         assert_eq!(b.row_y(opened, 0, 0), 0.0);
         assert_eq!(b.row_y(opened, 1, 0), pitch * 1.1);
@@ -2210,7 +2673,7 @@ mod tests {
         library::group(&mut maps);
         let mut b = Browser::new(None, Sort::Artist);
         let m = Metrics::new(1920.0, 1080.0);
-        b.layout = b.compute_layout(&m, &Skin::default());
+        b.geom = b.compute_layout(&m, &Skin::default());
         b.set_library(Library { maps, scores: Vec::new(), collections: Vec::new() });
         for _ in 0..30 {
             press(&mut b, ui::KEY_DOWN);
@@ -2221,8 +2684,8 @@ mod tests {
         }
         let rows = &b.rows[..b.rows_len];
         let row = rows.iter().find(|r| r.selected).unwrap();
-        let middle = b.layout.view.y + b.layout.view.h * 0.5;
-        assert!((row.rect.y + b.layout.pitch * 0.5 - middle).abs() < 2.0, "{row:?}");
+        let middle = b.geom.view.y + b.geom.view.h * 0.5;
+        assert!((row.rect.y + b.geom.pitch * 0.5 - middle).abs() < 2.0, "{row:?}");
         assert!(rows.iter().all(|r| r.selected || r.rect.x > row.rect.x), "it stands out to the left");
         assert!(rows.len() > 6 && rows.len() < 14, "{} buttons on a 1080 line screen", rows.len());
     }
@@ -2240,7 +2703,7 @@ mod tests {
         }
         library::group(&mut maps);
         let mut b = Browser::new(None, Sort::Artist);
-        b.layout = b.compute_layout(&Metrics::new(1920.0, 1080.0), &Skin::default());
+        b.geom = b.compute_layout(&Metrics::new(1920.0, 1080.0), &Skin::default());
         b.set_library(Library { maps, scores: Vec::new(), collections: Vec::new() });
         b.set_sort(Sort::Difficulty);
         b.between_frames();
@@ -2272,7 +2735,7 @@ mod tests {
         }
         library::group(&mut maps);
         let mut b = Browser::new(None, Sort::Artist);
-        b.layout = b.compute_layout(&Metrics::new(1920.0, 1080.0), &Skin::default());
+        b.geom = b.compute_layout(&Metrics::new(1920.0, 1080.0), &Skin::default());
         b.set_library(Library { maps, scores: Vec::new(), collections: Vec::new() });
         b.set_group(Group::Difficulty);
         b.between_frames();
@@ -2339,13 +2802,13 @@ mod tests {
             let i = Input { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5, pressed: true, ..input(&[]) };
             b.update(&i, &m, &skin);
         };
-        let tab = b.layout.tab(1);
+        let tab = b.geom.tab(1);
         click(&mut b, tab);
         assert_eq!(b.group, Group::Artist);
-        let group = b.layout.group;
+        let group = b.geom.group;
         click(&mut b, group);
         assert!(b.group_menu);
-        let group = b.layout.group;
+        let group = b.geom.group;
         let creator = Rect::new(group.x, group.y + group.h * 3.0, group.w, group.h);
         click(&mut b, creator);
         assert_eq!(b.group, Group::Creator);
@@ -2463,5 +2926,364 @@ mod tests {
         assert_eq!(say(999), "999");
         assert_eq!(say(1000), "1,000");
         assert_eq!(say(12_345_678), "12,345,678");
+    }
+
+    #[test]
+    fn carousel_anim_flags_flatten_x_push_and_y_curve() {
+        let m = Metrics::new(1920.0, 1080.0);
+        let skin = Skin::default();
+        let idle = Input { dt: 0.0, ..input(&[]) };
+
+        let mut b = browser();
+        assert!(b.draw_background);
+        assert!(b.anim_x_push);
+        assert!(b.anim_y_curve);
+
+        b.update(&idle, &m, &skin);
+        let default_xs: Vec<f32> = b.rows[..b.rows_len].iter().map(|r| r.rect.x).collect();
+        assert!(default_xs.len() >= 3);
+        let sel_idx = b.rows[..b.rows_len].iter().position(|r| r.selected).unwrap();
+        let unsel_idx = b.rows[..b.rows_len].iter().position(|r| !r.selected && !r.child).unwrap();
+        assert!(default_xs[unsel_idx] > default_xs[sel_idx], "defaults push unselected rows right");
+
+        // Disable y-curve only: selected and child rows (at different Y) share the exact same X,
+        // while unselected rows remain pushed right by 0.075 * view.w.
+        b.anim_y_curve = false;
+        b.update(&idle, &m, &skin);
+        let no_curve_rows = &b.rows[..b.rows_len];
+        let base_x = (b.geom.view.x + (b.geom.view.w - b.geom.body.0 * 0.85).max(0.0)).floor() + b.geom.inset.0;
+        for row in no_curve_rows {
+            if row.child || row.selected {
+                assert_eq!(row.rect.x, base_x, "selected/child rows share flat base X without y-curve");
+            } else {
+                assert!(row.rect.x > base_x, "unselected rows remain pushed when anim_x_push is true");
+            }
+        }
+
+        // Disable both x-push and y-curve: all rows share the exact same X.
+        let mut settings = crate::config::McOsuSettings::default();
+        settings.songbrowser_button_anim_x_push = false;
+        settings.songbrowser_button_anim_y_curve = false;
+        settings.draw_songbrowser_background = false;
+        b.apply_settings(&settings);
+        b.update(&idle, &m, &skin);
+        for row in &b.rows[..b.rows_len] {
+            assert_eq!(row.rect.x, base_x, "all rows share flat X when both x-push and y-curve are disabled");
+        }
+
+        // Verify draw_background = false skips drawing the backdrop image.
+        let backdrop = Backdrop { w: 1920.0, h: 1080.0 };
+        b.backdrop_age = 1.0;
+        let count = |b: &mut Browser| {
+            let mut store = vec![std::mem::MaybeUninit::<rsu_gfx::Inst>::uninit(); 16384];
+            let mut batch = unsafe { Batch::over(store.as_mut_ptr().cast(), store.len()) };
+            b.draw(&mut batch, &m, &skin, &backdrop, 0, true, true);
+            batch.len()
+        };
+        let without_bg = count(&mut b);
+        b.draw_background = true;
+        let with_bg = count(&mut b);
+        assert_eq!(with_bg - without_bg, 1, "draw_background=false skips only the backdrop quad");
+    }
+
+    fn make_score(md5: [u8; 16], score: u64, n300: u32, n100: u32, max_combo: u32, unix_time: i64, player: &str) -> Score {
+        Score {
+            md5,
+            summary: rsu_core::game::Summary {
+                score,
+                max_combo,
+                n300,
+                n100,
+                ..Default::default()
+            },
+            mods: 0,
+            rate_pct: 0,
+            unix_time,
+            player: player.into(),
+            path: PathBuf::from("/tmp/score.tkr"),
+            stable: false,
+        }
+    }
+
+    #[test]
+    fn song_select_layout_scaling_and_scores_toggle_preserve_selection_and_anchor() {
+        let mut maps: Vec<MapInfo> =
+            (0..40).map(|i| {
+                let mut m = map(&format!("{i:02}"), &format!("artist {i:02}"), "song", "Hard", 100 + i);
+                m.stars[0] = 5.2;
+                m
+            }).collect();
+        library::group(&mut maps);
+        let md5 = maps[20].md5;
+        let scores = vec![make_score(md5, 500_000, 100, 5, 105, 1000, "Alice")];
+
+        let mut b = Browser::new(None, Sort::Artist);
+        let m = Metrics::new(1920.0, 1080.0);
+        let skin = Skin::default();
+        let idle = Input { dt: 0.0, ..input(&[]) };
+        b.geom = b.compute_layout(&m, &skin);
+        b.set_library(Library { maps, scores, collections: Vec::new() });
+        b.select_map(20, 0);
+        b.centre_selection(true);
+        b.update(&idle, &m, &skin);
+
+        let base_body = b.geom.body;
+        let base_pitch = b.geom.pitch;
+        let base_score_h = b.geom.score_h;
+        let selected_before = b.selected;
+        assert_eq!(b.shown_scores.len(), 1);
+
+        let mut settings = crate::config::McOsuSettings::default();
+        settings.layout.row_height_scale = 1.4;
+        settings.layout.list_width_scale = 0.8;
+        settings.layout.row_gap_scale = 1.6;
+        settings.layout.selected_offset_scale = 1.5;
+        settings.layout.scores_density = 1.4;
+        b.apply_settings(&settings);
+        b.update(&idle, &m, &skin);
+
+        assert_eq!(b.selected, selected_before, "layout change must not reset selection");
+        assert!(b.geom.body.1 > base_body.1, "row_height_scale scales row height");
+        assert!(b.geom.body.0 < base_body.0, "list_width_scale scales row width");
+        assert!(b.geom.pitch > base_pitch, "row_gap_scale scales pitch");
+        assert!(b.geom.score_h < base_score_h, "higher scores_density makes score rows more compact");
+
+        // Selected row stays anchored to the centre of the viewport and remains clickable.
+        let sel_row = b.rows[..b.rows_len].iter().find(|r| r.selected).unwrap().rect;
+        let middle = b.geom.view.y + b.geom.view.h * 0.5;
+        assert!((sel_row.y + b.geom.pitch * 0.5 - middle).abs() < 2.0, "scroll anchor preserved: {sel_row:?}");
+        let (cx, cy) = (sel_row.x + 20.0, sel_row.y + sel_row.h * 0.5);
+        assert_eq!(b.update(&Input { x: cx, y: cy, pressed: true, down: true, ..idle }, &m, &skin), BrowserAction::None);
+        assert_eq!(b.update(&Input { x: cx, y: cy, pressed: false, down: false, ..idle }, &m, &skin), BrowserAction::Start);
+
+        // Hiding and showing the scoreboard preserves selected map and shown_scores.
+        settings.layout.show_scores = false;
+        b.apply_settings(&settings);
+        b.update(&idle, &m, &skin);
+        assert_eq!(b.selected, selected_before);
+        assert_eq!(b.shown_scores.len(), 1);
+
+        settings.layout.show_scores = true;
+        b.apply_settings(&settings);
+        b.update(&idle, &m, &skin);
+        assert_eq!(b.selected, selected_before);
+        assert_eq!(b.shown_scores.len(), 1);
+
+        // layout_rects exposes live non-empty regions.
+        let rects = b.layout_rects(&m, &skin);
+        assert_eq!(rects.map_list, b.geom.view);
+        assert_eq!(rects.scoreboard, b.geom.scores);
+        assert!(rects.metadata.w > 0.0 && rects.metadata.h > 0.0);
+        assert!(rects.search.w > 0.0 && rects.search.h > 0.0);
+        assert!(rects.filters.w > 0.0 && rects.filters.h > 0.0);
+        assert!(rects.bottom_bar.w > 0.0 && rects.bottom_bar.h > 0.0);
+
+        // show_stars and show_secondary_meta reduce drawn row instances when disabled.
+        let draw_count = |b: &mut Browser| {
+            let mut store = vec![std::mem::MaybeUninit::<rsu_gfx::Inst>::uninit(); 16384];
+            let mut batch = unsafe { Batch::over(store.as_mut_ptr().cast(), store.len()) };
+            b.draw(&mut batch, &m, &skin, &Backdrop::default(), 0, true, true);
+            batch.len()
+        };
+        let full = draw_count(&mut b);
+        settings.layout.show_stars = false;
+        settings.layout.show_secondary_meta = false;
+        b.apply_settings(&settings);
+        let minimal = draw_count(&mut b);
+        assert!(minimal < full, "hiding stars and secondary meta reduces drawn instances");
+    }
+
+    #[test]
+    fn hidden_layout_blocks_do_not_intercept_clicks_while_hotkeys_and_typing_work() {
+        let mut b = browser();
+        let m = Metrics::new(1920.0, 1080.0);
+        let skin = Skin::default();
+        let idle = Input { dt: 0.0, ..input(&[]) };
+        let md5 = b.selected_map().unwrap().md5;
+        b.add_score(make_score(md5, 900_000, 100, 0, 100, 500, "Player"));
+        b.update(&idle, &m, &skin);
+
+        // Capture rects while visible.
+        let back = b.geom.back;
+        let mods_btn = b.geom.nav[1];
+        let opts_btn = b.geom.nav[3];
+        let sort_btn = b.geom.sort;
+        let group_btn = b.geom.group;
+        let tab_btn = b.geom.tab(1);
+        let pill = b.score_sort_pill(&m, &b.geom);
+        let score_area = b.score_list_rect(&m, &b.geom);
+
+        let mut settings = crate::config::McOsuSettings::default();
+        settings.layout.show_scores = false;
+        settings.layout.show_metadata = false;
+        settings.layout.show_search = false;
+        settings.layout.show_filters = false;
+        settings.layout.show_bottom_buttons = false;
+        b.apply_settings(&settings);
+        b.update(&idle, &m, &skin);
+
+        let click = |b: &mut Browser, r: Rect| -> BrowserAction {
+            let (x, y) = r.centre();
+            let a1 = b.update(&Input { x, y, pressed: true, down: true, ..idle }, &m, &skin);
+            let a2 = b.update(&Input { x, y, pressed: false, down: false, ..idle }, &m, &skin);
+            if a1 != BrowserAction::None { a1 } else { a2 }
+        };
+
+        assert_eq!(click(&mut b, back), BrowserAction::None);
+        assert_eq!(click(&mut b, mods_btn), BrowserAction::None);
+        assert_eq!(click(&mut b, opts_btn), BrowserAction::None);
+        assert_eq!(click(&mut b, sort_btn), BrowserAction::None);
+        assert!(!b.sort_open);
+        assert_eq!(click(&mut b, group_btn), BrowserAction::None);
+        assert!(!b.group_menu);
+        assert_eq!(click(&mut b, tab_btn), BrowserAction::None);
+        assert_eq!(b.group, Group::None);
+        assert_eq!(click(&mut b, pill), BrowserAction::None);
+        assert_eq!(b.score_sort, ScoreSort::Score);
+        assert_eq!(click(&mut b, Rect::new(score_area.x + 10.0, score_area.y + 10.0, 20.0, 20.0)), BrowserAction::None);
+
+        // Hotkeys still work with bottom buttons hidden.
+        assert_eq!(press(&mut b, ui::KEY_F1), BrowserAction::Mods);
+        assert_eq!(press(&mut b, ui::KEY_F3), BrowserAction::Options);
+        assert_eq!(press(&mut b, ui::KEY_ESC), BrowserAction::Back);
+
+        // Typing still filters even when search overlay is hidden.
+        type_text(&mut b, "freedom");
+        assert_eq!(b.query, "freedom");
+        assert_eq!(b.order, [2]);
+    }
+
+    #[test]
+    fn search_filter_operators_and_malformed_tokens() {
+        let mut m1 = map("1", "DECO*27", "Ghost Rule", "Hard", 200);
+        m1.ar = 8.0; m1.cs = 4.0; m1.od = 7.0; m1.hp = 5.0; m1.stars[0] = 4.5; m1.bpm = [160.0, 160.0, 160.0]; m1.length_ms = 85_000;
+
+        let mut m2 = map("2", "xi", "FREEDOM DiVE", "FOUR DIMENSIONS", 1500);
+        m2.ar = 9.5; m2.cs = 4.2; m2.od = 8.0; m2.hp = 6.0; m2.stars[0] = 7.3; m2.bpm = [222.0, 222.0, 222.0]; m2.length_ms = 240_000;
+
+        let mut m3 = map("3", "Phoneboy", "Nevermind", "Extreme", 500);
+        m3.ar = 9.2; m3.cs = 3.5; m3.od = 8.5; m3.hp = 4.0; m3.stars[0] = 5.8; m3.bpm = [185.0, 185.0, 185.0]; m3.length_ms = 115_000;
+
+        let mut maps = vec![m1, m2, m3];
+        library::group(&mut maps);
+        let mut b = Browser::new(None, Sort::Artist);
+        b.geom = b.compute_layout(&Metrics::new(1920.0, 1080.0), &Skin::default());
+        b.set_library(Library { maps, scores: Vec::new(), collections: Vec::new() });
+
+        let matching_titles = |b: &mut Browser, q: &str| -> Vec<String> {
+            b.query.clear();
+            b.query.push_str(q);
+            b.refilter(0);
+            b.maps.iter().zip(&b.matches).filter(|(_, &hit)| hit).map(|(m, _)| m.title.clone()).collect()
+        };
+
+        assert_eq!(matching_titles(&mut b, "ar>9"), vec!["FREEDOM DiVE", "Nevermind"]);
+        assert_eq!(matching_titles(&mut b, "ar>=9.5"), vec!["FREEDOM DiVE"]);
+        assert_eq!(matching_titles(&mut b, "ar<9"), vec!["Ghost Rule"]);
+        assert_eq!(matching_titles(&mut b, "cs<=4"), vec!["Ghost Rule", "Nevermind"]);
+        assert_eq!(matching_titles(&mut b, "od=8"), vec!["FREEDOM DiVE"]);
+        assert_eq!(matching_titles(&mut b, "hp>=5"), vec!["Ghost Rule", "FREEDOM DiVE"]);
+        assert_eq!(matching_titles(&mut b, "stars>5.5"), vec!["FREEDOM DiVE", "Nevermind"]);
+        assert_eq!(matching_titles(&mut b, "star>=6"), vec!["FREEDOM DiVE"]);
+        assert_eq!(matching_titles(&mut b, "bpm>=180"), vec!["FREEDOM DiVE", "Nevermind"]);
+        assert_eq!(matching_titles(&mut b, "length<120"), vec!["Ghost Rule", "Nevermind"]);
+        assert_eq!(matching_titles(&mut b, "len<=90"), vec!["Ghost Rule"]);
+        assert_eq!(matching_titles(&mut b, "AR>9 freedom bpm>=200"), vec!["FREEDOM DiVE"]);
+
+        // Malformed tokens never panic and fall back cleanly to substring matching.
+        for bad in ["ar>", "ar>abc", "cs=", "=5", "foo>9", "ar>NaN", ">=<="] {
+            assert!(matching_titles(&mut b, bad).is_empty(), "malformed token {bad:?} should not panic or match");
+        }
+    }
+
+    #[test]
+    fn local_score_sorting_cycles_and_orders_scores_correctly() {
+        let mut b = browser();
+        let m = Metrics::new(1920.0, 1080.0);
+        let skin = Skin::default();
+        let idle = Input { dt: 0.0, ..input(&[]) };
+        let md5 = b.selected_map().unwrap().md5;
+
+        // Distinct winners for Score, Accuracy, Combo, Date.
+        b.add_score(make_score(md5, 1_000_000, 90, 10, 300, 100, "BestScore"));
+        b.add_score(make_score(md5, 800_000, 100, 0, 250, 200, "BestAcc"));
+        b.add_score(make_score(md5, 900_000, 95, 5, 500, 300, "BestCombo"));
+        b.add_score(make_score(md5, 700_000, 85, 15, 200, 400, "Newest"));
+        b.update(&idle, &m, &skin);
+
+        fn top_player(b: &Browser) -> &str {
+            b.score(b.shown_scores[0] as usize).unwrap().player.as_str()
+        }
+        assert_eq!(b.score_sort, ScoreSort::Score);
+        assert_eq!(top_player(&b), "BestScore");
+
+        let click_pill = |b: &mut Browser| {
+            let pill = b.score_sort_pill(&m, &b.geom);
+            let (x, y) = pill.centre();
+            assert_eq!(b.update(&Input { x, y, pressed: true, down: true, ..idle }, &m, &skin), BrowserAction::None);
+            assert_eq!(b.update(&Input { x, y, pressed: false, down: false, ..idle }, &m, &skin), BrowserAction::None);
+        };
+
+        click_pill(&mut b);
+        assert_eq!(b.score_sort, ScoreSort::Pp);
+        assert_eq!(b.score_sort.label(), "Sort: PP");
+
+        click_pill(&mut b);
+        assert_eq!(b.score_sort, ScoreSort::Accuracy);
+        assert_eq!(top_player(&b), "BestAcc");
+
+        click_pill(&mut b);
+        assert_eq!(b.score_sort, ScoreSort::Combo);
+        assert_eq!(top_player(&b), "BestCombo");
+
+        click_pill(&mut b);
+        assert_eq!(b.score_sort, ScoreSort::Date);
+        assert_eq!(top_player(&b), "Newest");
+
+        click_pill(&mut b);
+        assert_eq!(b.score_sort, ScoreSort::Score);
+        assert_eq!(top_player(&b), "BestScore");
+
+        // Clicking the first score row below the pill opens that top score.
+        let list = b.score_list_rect(&m, &b.geom);
+        let (sx, sy) = (list.x + 20.0, list.y + b.geom.score_h * 0.5);
+        assert_eq!(b.update(&Input { x: sx, y: sy, pressed: true, down: true, ..idle }, &m, &skin), BrowserAction::None);
+        assert_eq!(
+            b.update(&Input { x: sx, y: sy, pressed: false, down: false, ..idle }, &m, &skin),
+            BrowserAction::ShowScore(b.shown_scores[0] as usize)
+        );
+    }
+
+    #[test]
+    fn score_sort_pp_orders_higher_pp_scores_first() {
+        let mut b = browser();
+        let idx = b.selected.unwrap() as usize;
+        b.maps[idx].stars[0] = 5.5;
+        b.maps[idx].stars[rsu_formats::osudb::star_slot(mods::HARD_ROCK)] = 6.1;
+        b.maps[idx].od = 8.5;
+        b.maps[idx].ar = 9.2;
+        b.maps[idx].circles = 300;
+        let md5 = b.maps[idx].md5;
+
+        // Low-PP score with high raw score (more misses, lower combo).
+        let mut choke = make_score(md5, 950_000, 270, 25, 140, 100, "Choke");
+        choke.summary.miss = 5;
+        // High-PP NM FC.
+        let nm_fc = make_score(md5, 850_000, 298, 2, 300, 200, "NmFc");
+        // Highest-PP HR FC (higher stars + higher OD).
+        let mut hr_fc = make_score(md5, 800_000, 295, 5, 300, 300, "HrFc");
+        hr_fc.mods = mods::HARD_ROCK;
+
+        b.add_score(choke);
+        b.add_score(nm_fc);
+        b.add_score(hr_fc);
+
+        assert_eq!(b.score_sort, ScoreSort::Score);
+        assert_eq!(b.score(b.shown_scores[0] as usize).unwrap().player, "Choke");
+
+        b.set_score_sort(ScoreSort::Pp);
+        let order: Vec<&str> = b.shown_scores.iter().map(|&i| b.score(i as usize).unwrap().player.as_str()).collect();
+        assert_eq!(order, vec!["HrFc", "NmFc", "Choke"]);
+        assert_eq!(estimated_score_pp(0.0, 8.0, 9.0, 300, b.score(b.shown_scores[0] as usize).unwrap()), 0.0);
     }
 }

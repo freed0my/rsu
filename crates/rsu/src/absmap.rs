@@ -12,7 +12,7 @@
 //! driver, OpenTabletDriver or anything else that produces an absolute
 //! pointer, on any monitor layout.
 
-use rsu_platform::evdev::{CursorSample, DeviceInfo};
+use rsu_platform::input::{CursorSample, DeviceInfo};
 
 #[derive(Clone, Copy, Default)]
 struct AxisFit {
@@ -132,6 +132,8 @@ pub enum CursorSource {
     /// evdev stretched over a fullscreen window, when the window system
     /// delivers no pointer events to learn from.
     EvdevFullscreen,
+    #[cfg(windows)]
+    RawRelative,
 }
 
 impl CursorSource {
@@ -139,12 +141,14 @@ impl CursorSource {
         match self {
             CursorSource::None => "NONE",
             CursorSource::Window => "WINDOW-SYSTEM",
-            CursorSource::EvdevFit => "EVDEV (LEARNED MAP)",
-            CursorSource::EvdevFullscreen => "EVDEV (FULLSCREEN MAP)",
+            #[cfg(windows)]
+            CursorSource::RawRelative => "RAW INPUT (RELATIVE)",
+            CursorSource::EvdevFit => if cfg!(windows) { "RAW INPUT (LEARNED MAP)" } else { "EVDEV (LEARNED MAP)" },
+            CursorSource::EvdevFullscreen => if cfg!(windows) { "RAW INPUT (FULLSCREEN MAP)" } else { "EVDEV (FULLSCREEN MAP)" },
         }
     }
     pub fn is_evdev(self) -> bool {
-        matches!(self, CursorSource::EvdevFit | CursorSource::EvdevFullscreen)
+        !matches!(self, CursorSource::None | CursorSource::Window)
     }
 }
 
@@ -429,6 +433,10 @@ impl AbsMap {
         now_ns: u64,
     ) -> Cursor {
         if let Some(s) = latest.filter(|s| s.t_ns != 0) {
+            #[cfg(windows)]
+            if s.dev == 2 {
+                return Cursor { x: s.x as f32, y: s.y as f32, t_ns: s.t_ns, source: CursorSource::RawRelative };
+            }
             let fit = &self.fits[s.dev as usize % MAX_DEVICES];
             if fit.valid && s.t_ns > self.win_unexplained_ns {
                 let (x, y) = fit.map(&s);
@@ -462,7 +470,7 @@ impl AbsMap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rsu_platform::evdev::DeviceKind;
+    use rsu_platform::input::DeviceKind;
 
     const DEV: u8 = 3;
 

@@ -51,6 +51,12 @@ impl Backgrounds {
         let _ = self.requests.send(path);
     }
 
+    /// Only during startup, after queuing the first request and before playback.
+    /// A failed spawn or decoder exit disconnects the channel instead of hanging.
+    pub fn wait_initial(&self) -> Option<Decoded> {
+        self.results.recv().ok()
+    }
+
     pub fn poll(&self) -> Option<Decoded> {
         self.results.try_recv().ok()
     }

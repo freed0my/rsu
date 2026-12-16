@@ -1,5 +1,4 @@
-//! The mod selection, laid out as McOsu's grid (`OsuModSelector`). The
-//! mods rsu does not have yet keep their places and are shown faintly.
+//! The mod selection, laid out as McOsu's grid (`OsuModSelector`).
 
 use crate::skin::{Skin, MOD_IMAGES};
 use crate::text::StackStr;
@@ -10,7 +9,7 @@ use rsu_formats::osu::PracticeDifficulty;
 use rsu_gfx::Batch;
 
 /// The bit osu! gives the autoplay mod; here it only marks the button.
-const AUTOPLAY: u32 = 2048;
+const AUTOPLAY: u32 = mods::AUTOPLAY;
 
 /// A place in the grid: the mod's bit, its short name, the key McOsu binds
 /// to it, and which kind it is (0 easier, 1 harder, 2 special).
@@ -27,22 +26,39 @@ const fn cell(bit: u32, name: &'static str, key: u32, kind: usize, column: usize
     Cell { bit, name, key, kind, column, row }
 }
 
-const GRID: [Cell; 12] = [
-    cell(2, "EZ", 16, 0, 0, 0),
-    cell(1, "NF", 17, 0, 1, 0),
-    cell(256, "HT", 18, 0, 2, 0),
-    cell(16, "HR", 30, 1, 0, 1),
-    cell(32, "SD", 31, 1, 1, 1),
-    cell(64, "DT", 32, 1, 2, 1),
-    cell(8, "HD", 33, 1, 3, 1),
-    cell(1024, "FL", 34, 1, 4, 1),
-    cell(128, "RX", 44, 2, 0, 2),
-    cell(8192, "AP", 45, 2, 1, 2),
-    cell(4096, "SO", 46, 2, 2, 2),
+const GRID: [Cell; 14] = [
+    cell(mods::EASY, "EZ", 16, 0, 0, 0),
+    cell(mods::NO_FAIL, "NF", 17, 0, 1, 0),
+    cell(mods::HALF_TIME, "HT", 18, 0, 2, 0),
+    cell(mods::HARD_ROCK, "HR", 30, 1, 0, 1),
+    cell(mods::SUDDEN_DEATH, "SD", 31, 1, 1, 1),
+    cell(mods::DOUBLE_TIME, "DT", 32, 1, 2, 1),
+    cell(mods::HIDDEN, "HD", 33, 1, 3, 1),
+    cell(mods::FLASHLIGHT, "FL", 34, 1, 4, 1),
+    cell(mods::RELAX, "RX", 44, 2, 0, 2),
+    cell(mods::AUTOPILOT, "AP", 45, 2, 1, 2),
+    cell(mods::SPUN_OUT, "SO", 46, 2, 2, 2),
     cell(AUTOPLAY, "AT", 47, 2, 3, 2),
+    cell(mods::TARGET, "TP", 48, 2, 4, 2),
+    cell(mods::SCORE_V2, "V2", 49, 2, 5, 2),
 ];
 /// The mods that do something in rsu.
-const AVAILABLE: u32 = mods::NO_FAIL | mods::EASY | mods::HARD_ROCK | mods::HIDDEN | mods::HALF_TIME | mods::DOUBLE_TIME | mods::NIGHTCORE | mods::RELAX | mods::SUDDEN_DEATH | mods::SPUN_OUT | AUTOPLAY;
+const AVAILABLE: u32 = mods::NO_FAIL
+    | mods::EASY
+    | mods::HARD_ROCK
+    | mods::HIDDEN
+    | mods::HALF_TIME
+    | mods::DAYCORE
+    | mods::DOUBLE_TIME
+    | mods::NIGHTCORE
+    | mods::RELAX
+    | mods::FLASHLIGHT
+    | mods::AUTOPILOT
+    | mods::SUDDEN_DEATH
+    | mods::SPUN_OUT
+    | mods::TARGET
+    | mods::SCORE_V2
+    | AUTOPLAY;
 const COLOURS: [[u8; 3]; 3] = [[90, 190, 70], [220, 70, 70], [70, 150, 235]];
 const KEY_1: u32 = 2;
 const KEY_2: u32 = 3;
@@ -54,56 +70,253 @@ const SLIDER_MAX_PCT: f32 = mods::RATE_MAX_PCT as f32;
 const RATE_STEP: i32 = 5;
 const PRACTICE_ROWS: [(&str, f32, f32); 4] = [
     ("CS", -1.0, PracticeDifficulty::CS_MAX),
-    ("AR", -1.0, 10.0),
-    ("OD", -1.0, 10.0),
+    ("AR", -1.0, PracticeDifficulty::AR_MAX),
+    ("OD", -1.0, PracticeDifficulty::OD_MAX),
     ("HP", -1.0, PracticeDifficulty::HP_MAX),
 ];
+const PITCH_OFF: f32 = 0.45;
+const PITCH_MIN: f32 = 0.50;
+const PITCH_MAX: f32 = 2.00;
+const PITCH_STEP: f32 = 0.05;
+const ROTATION_MAX: f32 = 360.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpMod {
+    FlipLeftRight,
+    FlipUpDown,
+    FadingCursor,
+    NoSpinners,
+    No50s,
+    No100s,
+    Ming3012,
+    HalfWindow,
+    FullAlternate,
+    StrictTracking,
+    Jigsaw1,
+    Jigsaw2,
+    Endless,
+    ReverseSliders,
+    Random,
+    Wobble1,
+    Wobble2,
+    ArWobble,
+    Timewarp,
+    ArTimewarp,
+    Minimize,
+    ApproachDifferent,
+    Mafham,
+    Millhioref,
+    Shirone,
+    Fps,
+}
+
+const EXP_MODS: [ExpMod; 26] = [
+    ExpMod::FlipLeftRight,
+    ExpMod::FlipUpDown,
+    ExpMod::FadingCursor,
+    ExpMod::NoSpinners,
+    ExpMod::No50s,
+    ExpMod::No100s,
+    ExpMod::Ming3012,
+    ExpMod::HalfWindow,
+    ExpMod::FullAlternate,
+    ExpMod::StrictTracking,
+    ExpMod::Jigsaw1,
+    ExpMod::Jigsaw2,
+    ExpMod::Endless,
+    ExpMod::ReverseSliders,
+    ExpMod::Random,
+    ExpMod::Wobble1,
+    ExpMod::Wobble2,
+    ExpMod::ArWobble,
+    ExpMod::Timewarp,
+    ExpMod::ArTimewarp,
+    ExpMod::Minimize,
+    ExpMod::ApproachDifferent,
+    ExpMod::Mafham,
+    ExpMod::Millhioref,
+    ExpMod::Shirone,
+    ExpMod::Fps,
+];
+
+impl ExpMod {
+    fn label(self) -> &'static str {
+        match self {
+            Self::FlipLeftRight => "Flip Left/Right",
+            Self::FlipUpDown => "Flip Up/Down",
+            Self::FadingCursor => "Fading Cursor",
+            Self::NoSpinners => "No Spinners",
+            Self::No50s => "No 50s",
+            Self::No100s => "No 100s",
+            Self::Ming3012 => "Ming3012",
+            Self::HalfWindow => "Half Window",
+            Self::FullAlternate => "Full Alternate",
+            Self::StrictTracking => "Strict Tracking",
+            Self::Jigsaw1 => "Jigsaw 1",
+            Self::Jigsaw2 => "Jigsaw 2",
+            Self::Endless => "Endless",
+            Self::ReverseSliders => "Reverse Sliders",
+            Self::Random => "Random",
+            Self::Wobble1 => "Wobble 1",
+            Self::Wobble2 => "Wobble 2",
+            Self::ArWobble => "AR Wobble",
+            Self::Timewarp => "Timewarp",
+            Self::ArTimewarp => "AR Timewarp",
+            Self::Minimize => "Minimize",
+            Self::ApproachDifferent => "Approach Diff",
+            Self::Mafham => "Mafham",
+            Self::Millhioref => "MillhioreF",
+            Self::Shirone => "Shirone",
+            Self::Fps => "FPS (2D)",
+        }
+    }
+
+    fn is_on(self, p: &PracticeDifficulty) -> bool {
+        match self {
+            Self::FlipLeftRight => p.flip_left_right || p.exp.flip_left_right,
+            Self::FlipUpDown => p.flip_up_down || p.exp.flip_up_down,
+            Self::FadingCursor => p.fading_cursor || p.exp.fading_cursor,
+            Self::NoSpinners => p.no_spinners || p.exp.no_spinners,
+            Self::No50s => p.no_50s || p.exp.no_50s,
+            Self::No100s => p.exp.no_100s,
+            Self::Ming3012 => p.exp.ming3012,
+            Self::HalfWindow => p.exp.half_window,
+            Self::FullAlternate => p.exp.full_alternate,
+            Self::StrictTracking => p.exp.strict_tracking,
+            Self::Jigsaw1 => p.exp.jigsaw1,
+            Self::Jigsaw2 => p.exp.jigsaw2,
+            Self::Endless => p.exp.endless,
+            Self::ReverseSliders => p.exp.reverse_sliders,
+            Self::Random => p.exp.random,
+            Self::Wobble1 => p.exp.wobble1,
+            Self::Wobble2 => p.exp.wobble2,
+            Self::ArWobble => p.exp.ar_wobble,
+            Self::Timewarp => p.exp.timewarp,
+            Self::ArTimewarp => p.exp.ar_timewarp,
+            Self::Minimize => p.exp.minimize,
+            Self::ApproachDifferent => p.exp.approach_different,
+            Self::Mafham => p.exp.mafham,
+            Self::Millhioref => p.exp.millhioref,
+            Self::Shirone => p.exp.shirone,
+            Self::Fps => p.exp.fps,
+        }
+    }
+
+    fn toggle(self, p: &mut PracticeDifficulty) {
+        match self {
+            Self::FlipLeftRight => {
+                let v = !(p.flip_left_right || p.exp.flip_left_right);
+                p.flip_left_right = v;
+                p.exp.flip_left_right = v;
+            }
+            Self::FlipUpDown => {
+                let v = !(p.flip_up_down || p.exp.flip_up_down);
+                p.flip_up_down = v;
+                p.exp.flip_up_down = v;
+            }
+            Self::FadingCursor => {
+                let v = !(p.fading_cursor || p.exp.fading_cursor);
+                p.fading_cursor = v;
+                p.exp.fading_cursor = v;
+            }
+            Self::NoSpinners => {
+                let v = !(p.no_spinners || p.exp.no_spinners);
+                p.no_spinners = v;
+                p.exp.no_spinners = v;
+            }
+            Self::No50s => {
+                let v = !(p.no_50s || p.exp.no_50s);
+                p.no_50s = v;
+                p.exp.no_50s = v;
+            }
+            Self::No100s => p.exp.no_100s = !p.exp.no_100s,
+            Self::Ming3012 => p.exp.ming3012 = !p.exp.ming3012,
+            Self::HalfWindow => p.exp.half_window = !p.exp.half_window,
+            Self::FullAlternate => p.exp.full_alternate = !p.exp.full_alternate,
+            Self::StrictTracking => p.exp.strict_tracking = !p.exp.strict_tracking,
+            Self::Jigsaw1 => p.exp.jigsaw1 = !p.exp.jigsaw1,
+            Self::Jigsaw2 => p.exp.jigsaw2 = !p.exp.jigsaw2,
+            Self::Endless => p.exp.endless = !p.exp.endless,
+            Self::ReverseSliders => p.exp.reverse_sliders = !p.exp.reverse_sliders,
+            Self::Random => p.exp.random = !p.exp.random,
+            Self::Wobble1 => p.exp.wobble1 = !p.exp.wobble1,
+            Self::Wobble2 => p.exp.wobble2 = !p.exp.wobble2,
+            Self::ArWobble => p.exp.ar_wobble = !p.exp.ar_wobble,
+            Self::Timewarp => p.exp.timewarp = !p.exp.timewarp,
+            Self::ArTimewarp => p.exp.ar_timewarp = !p.exp.ar_timewarp,
+            Self::Minimize => p.exp.minimize = !p.exp.minimize,
+            Self::ApproachDifferent => p.exp.approach_different = !p.exp.approach_different,
+            Self::Mafham => p.exp.mafham = !p.exp.mafham,
+            Self::Millhioref => p.exp.millhioref = !p.exp.millhioref,
+            Self::Shirone => p.exp.shirone = !p.exp.shirone,
+            Self::Fps => p.exp.fps = !p.exp.fps,
+        }
+    }
+}
+
+fn fit_px(px: f32, s: &str, max_w: f32) -> f32 {
+    let w = ui::text_width(px, s);
+    if w > max_w && w > 0.0 { px * (max_w / w) } else { px }
+}
 
 pub struct ModSelect {
     shown: f32,
-    grow: [f32; 12],
+    grow: [f32; 14],
     /// The speed slider is being dragged.
     dragging: bool,
     practice_drag: Option<usize>,
     experimental: bool,
+    exp_scroll: f32,
 }
 
 impl ModSelect {
     pub fn new() -> ModSelect {
-        ModSelect { shown: 0.0, grow: [0.0; 12], dragging: false, practice_drag: None, experimental: false }
+        ModSelect {
+            shown: 0.0,
+            grow: [0.0; 14],
+            dragging: false,
+            practice_drag: None,
+            experimental: false,
+            exp_scroll: 0.0,
+        }
     }
 
     fn experimental_panel(m: &Metrics) -> Rect {
         Rect::new(0.0, 0.0, m.osu(300.0).min(m.w * 0.3), m.h)
     }
 
-    fn experimental_flip(m: &Metrics) -> Rect {
+    fn experimental_list_rect(m: &Metrics) -> Rect {
         let panel = Self::experimental_panel(m);
-        Rect::new(m.osu(10.0), m.h * 0.075, panel.w - m.osu(20.0), m.h * 0.05)
+        let top = m.h * 0.07;
+        let bottom = m.h * 0.93;
+        Rect::new(panel.x, top, panel.w, (bottom - top).max(1.0))
     }
 
-    fn experimental_flip_up_down(m: &Metrics) -> Rect {
-        let mut row = Self::experimental_flip(m);
-        row.y += m.h * 0.06;
-        row
+    fn experimental_row(m: &Metrics, index: usize, scroll: f32) -> Rect {
+        let panel = Self::experimental_panel(m);
+        let pad = m.osu(10.0).min(panel.w * 0.1);
+        Rect::new(
+            pad,
+            m.h * 0.075 + index as f32 * (m.h * 0.06) - scroll,
+            (panel.w - pad * 2.0).max(1.0),
+            m.h * 0.05,
+        )
     }
 
-    fn experimental_fading_cursor(m: &Metrics) -> Rect {
-        let mut row = Self::experimental_flip(m);
-        row.y += m.h * 0.12;
-        row
+    fn experimental_max_scroll(m: &Metrics) -> f32 {
+        let list = Self::experimental_list_rect(m);
+        let content_end = m.h * 0.075 + EXP_MODS.len() as f32 * (m.h * 0.06);
+        (content_end - (list.y + list.h)).max(0.0)
     }
 
-    fn experimental_no_spinners(m: &Metrics) -> Rect {
-        let mut row = Self::experimental_flip(m);
-        row.y += m.h * 0.18;
-        row
-    }
-
-    fn experimental_no_50s(m: &Metrics) -> Rect {
-        let mut row = Self::experimental_flip(m);
-        row.y += m.h * 0.24;
-        row
+    fn experimental_split(row: Rect, sub_fraction: f32) -> (Rect, Rect) {
+        let gap = (row.w * 0.03).max(2.0);
+        let sub_w = ((row.w - gap) * sub_fraction).max(1.0);
+        let main_w = (row.w - gap - sub_w).max(1.0);
+        (
+            Rect::new(row.x, row.y, main_w, row.h),
+            Rect::new(row.x + main_w + gap, row.y, sub_w, row.h),
+        )
     }
 
     pub fn hide_experimental(&mut self) { self.experimental = false; }
@@ -115,20 +328,47 @@ impl ModSelect {
         if !self.experimental && input.x >= 0.0 && input.x < m.w * 0.05 && input.y >= 0.0 && input.y < m.h {
             self.experimental = true;
         }
-        if self.experimental && input.clicked(Self::experimental_flip(m)) {
-            practice.flip_left_right = !practice.flip_left_right;
-        }
-        if self.experimental && input.clicked(Self::experimental_flip_up_down(m)) {
-            practice.flip_up_down = !practice.flip_up_down;
-        }
-        if self.experimental && input.clicked(Self::experimental_fading_cursor(m)) {
-            practice.fading_cursor = !practice.fading_cursor;
-        }
-        if self.experimental && input.clicked(Self::experimental_no_spinners(m)) {
-            practice.no_spinners = !practice.no_spinners;
-        }
-        if self.experimental && input.clicked(Self::experimental_no_50s(m)) {
-            practice.no_50s = !practice.no_50s;
+        if self.experimental && input.over(panel) {
+            let max_scroll = Self::experimental_max_scroll(m);
+            if input.scroll != 0.0 {
+                self.exp_scroll = (self.exp_scroll + input.scroll * m.h * 0.09).clamp(0.0, max_scroll);
+            } else {
+                self.exp_scroll = self.exp_scroll.clamp(0.0, max_scroll);
+            }
+            let list = Self::experimental_list_rect(m);
+            if input.over(list) {
+                for (i, item) in EXP_MODS.into_iter().enumerate() {
+                    let row = Self::experimental_row(m, i, self.exp_scroll);
+                    if row.y + row.h < list.y || row.y > list.y + list.h {
+                        continue;
+                    }
+                    match item {
+                        ExpMod::Random => {
+                            let (main, sub) = Self::experimental_split(row, 0.30);
+                            if input.clicked(sub) {
+                                practice.exp.random = true;
+                                practice.exp.random_seed = practice.exp.random_seed.wrapping_add(1).max(1);
+                            } else if input.clicked(main) {
+                                item.toggle(practice);
+                            }
+                        }
+                        ExpMod::ApproachDifferent => {
+                            let (main, sub) = Self::experimental_split(row, 0.34);
+                            if input.clicked(sub) {
+                                practice.exp.approach_different = true;
+                                practice.exp.approach_different_style = practice.exp.approach_different_style.next();
+                            } else if input.clicked(main) {
+                                item.toggle(practice);
+                            }
+                        }
+                        _ => {
+                            if input.clicked(row) {
+                                item.toggle(practice);
+                            }
+                        }
+                    }
+                }
+            }
         }
         if self.experimental && !input.over(panel) {
             self.experimental = false;
@@ -139,29 +379,72 @@ impl ModSelect {
     pub fn draw_experimental(&self, batch: &mut Batch, m: &Metrics, input: &Input, practice: PracticeDifficulty) {
         if !self.experimental {
             let tab = Rect::new(0.0, m.h * 0.45, (m.w * 0.05).max(1.0), m.h * 0.1);
-            ui::button(batch, tab, [70, 70, 80], "EXP", m.px(ui::FONT_SUBTITLE) * 0.45, input.over(tab));
+            let tab_px = fit_px(m.px(ui::FONT_SUBTITLE) * 0.45, "EXP", tab.w * 0.9);
+            ui::button(batch, tab, [70, 70, 80], "EXP", tab_px, input.over(tab));
             return;
         }
         let panel = Self::experimental_panel(m);
+        let pad = m.osu(10.0).min(panel.w * 0.1);
+        let inner_w = (panel.w - pad * 2.0).max(1.0);
         batch.rect(panel.x, panel.y, panel.w, panel.h, [24, 24, 28, 245]);
-        let px = (m.px(ui::FONT_SUBTITLE) * 0.75).min(panel.w / 15.0);
-        ui::text(batch, m.osu(10.0), m.osu(14.0), px, ui::WHITE, "Experimental Mods (!)");
-        let row = Self::experimental_flip(m);
-        let label = if practice.flip_left_right { "[X] Flip Left/Right" } else { "[ ] Flip Left/Right" };
-        ui::button(batch, row, if practice.flip_left_right { [65, 120, 175] } else { [70, 70, 80] }, label, px, input.over(row));
-        let row = Self::experimental_flip_up_down(m);
-        let label = if practice.flip_up_down { "[X] Flip Up/Down" } else { "[ ] Flip Up/Down" };
-        ui::button(batch, row, if practice.flip_up_down { [65, 120, 175] } else { [70, 70, 80] }, label, px, input.over(row));
-        let row = Self::experimental_fading_cursor(m);
-        let label = if practice.fading_cursor { "[X] Fading Cursor" } else { "[ ] Fading Cursor" };
-        ui::button(batch, row, if practice.fading_cursor { [65, 120, 175] } else { [70, 70, 80] }, label, px, input.over(row));
-        let row = Self::experimental_no_spinners(m);
-        let label = if practice.no_spinners { "[X] No Spinners" } else { "[ ] No Spinners" };
-        ui::button(batch, row, if practice.no_spinners { [65, 120, 175] } else { [70, 70, 80] }, label, px, input.over(row));
-        let row = Self::experimental_no_50s(m);
-        let label = if practice.no_50s { "[X] No 50s" } else { "[ ] No 50s" };
-        ui::button(batch, row, if practice.no_50s { [65, 120, 175] } else { [70, 70, 80] }, label, px, input.over(row));
-        ui::text(batch, m.osu(10.0), row.y + row.h + m.osu(12.0), px * 0.8, [255, 200, 80, 255], "Results and replay not saved");
+        let base_px = (m.px(ui::FONT_SUBTITLE) * 0.75).min(panel.w / 15.0);
+        let title = "Experimental Mods (!)";
+        let title_px = fit_px(base_px, title, inner_w);
+        ui::text(batch, pad, m.osu(14.0).min(m.h * 0.02), title_px, ui::WHITE, title);
+
+        let list = Self::experimental_list_rect(m);
+        let max_scroll = Self::experimental_max_scroll(m);
+        let scroll = self.exp_scroll.clamp(0.0, max_scroll);
+        batch.clipped([panel.x, list.y, panel.x + panel.w, list.y + list.h], |batch| {
+            for (i, item) in EXP_MODS.into_iter().enumerate() {
+                let row = Self::experimental_row(m, i, scroll);
+                if row.y + row.h < list.y || row.y > list.y + list.h {
+                    continue;
+                }
+                let on = item.is_on(&practice);
+                let col = if on { [65, 120, 175] } else { [70, 70, 80] };
+                let mut label = StackStr::<32>::new();
+                let _ = write!(label, "{} {}", if on { "[X]" } else { "[ ]" }, item.label());
+                match item {
+                    ExpMod::Random => {
+                        let (main, sub) = Self::experimental_split(row, 0.30);
+                        let main_px = fit_px(base_px, label.as_str(), main.w * 0.92);
+                        ui::button(batch, main, col, label.as_str(), main_px, input.over(list) && input.over(main));
+                        let mut seed_str = StackStr::<16>::new();
+                        let _ = write!(seed_str, "#{}", practice.exp.random_seed);
+                        let sub_px = fit_px(base_px * 0.9, seed_str.as_str(), sub.w * 0.90);
+                        let sub_col = if on { [85, 145, 205] } else { [55, 55, 65] };
+                        ui::button(batch, sub, sub_col, seed_str.as_str(), sub_px, input.over(list) && input.over(sub));
+                    }
+                    ExpMod::ApproachDifferent => {
+                        let (main, sub) = Self::experimental_split(row, 0.34);
+                        let main_px = fit_px(base_px, label.as_str(), main.w * 0.92);
+                        ui::button(batch, main, col, label.as_str(), main_px, input.over(list) && input.over(main));
+                        let style_name = practice.exp.approach_different_style.name();
+                        let sub_px = fit_px(base_px * 0.85, style_name, sub.w * 0.90);
+                        let sub_col = if on { [85, 145, 205] } else { [55, 55, 65] };
+                        ui::button(batch, sub, sub_col, style_name, sub_px, input.over(list) && input.over(sub));
+                    }
+                    _ => {
+                        let row_px = fit_px(base_px, label.as_str(), row.w * 0.92);
+                        ui::button(batch, row, col, label.as_str(), row_px, input.over(list) && input.over(row));
+                    }
+                }
+            }
+        });
+
+        if max_scroll > 0.0 {
+            let bar_w = (m.osu(3.0)).clamp(1.0, (pad * 0.5).max(1.0));
+            let bar_x = (panel.x + panel.w - bar_w - 1.0).max(panel.x);
+            let total_h = list.h + max_scroll;
+            let thumb_h = (list.h * (list.h / total_h)).max(m.h * 0.05);
+            let thumb_y = list.y + (list.h - thumb_h) * (scroll / max_scroll);
+            batch.rrect(bar_x, thumb_y, bar_w, thumb_h, bar_w * 0.5, [180, 180, 195, 160]);
+        }
+
+        let warn = "Results and replay not saved";
+        let warn_px = fit_px(base_px * 0.8, warn, inner_w);
+        ui::text(batch, pad, list.y + list.h + m.h * 0.015, warn_px, [255, 200, 80, 255], warn);
     }
 
     /// An override row above the mod grid: name, slider, then value.
@@ -175,6 +458,25 @@ impl ModSelect {
         Rect::new((m.w - width) * 0.5, start + index as f32 * (height + gap), width, height)
     }
 
+    /// Side-by-side Pitch and Playfield Rotation override row below the speed slider.
+    fn extra_override_slot(m: &Metrics, skin: &Skin, side: usize) -> (Rect, Rect) {
+        let speed = Self::speed_row(m, skin);
+        let top = Self::cells(m, skin)[0].y;
+        let gap = ((top - 5.0 * speed.h) / 4.0) * 0.35;
+        let y = speed.y + speed.h + gap * 0.5;
+        let pair_w = m.osu(540.0).min(m.w * 0.86);
+        let mid_gap = m.osu(20.0).min(pair_w * 0.05);
+        let half_w = (pair_w - mid_gap) * 0.5;
+        let left_x = (m.w - pair_w) * 0.5;
+        let hx = left_x + side as f32 * (half_w + mid_gap);
+        let area = Rect::new(hx, y, half_w, speed.h);
+        let slider = Rect::new(hx + half_w * 0.25, y, half_w * 0.55, speed.h);
+        (area, slider)
+    }
+
+    fn pitch_slider(m: &Metrics, skin: &Skin) -> Rect { Self::extra_override_slot(m, skin, 0).1 }
+    fn rotation_slider(m: &Metrics, skin: &Skin) -> Rect { Self::extra_override_slot(m, skin, 1).1 }
+
     fn lock_button(m: &Metrics, skin: &Skin, i: usize) -> Rect {
         let row = Self::override_row(m, skin, i);
         let x = (row.x - m.osu(150.0)).max(0.0);
@@ -186,17 +488,38 @@ impl ModSelect {
 
     fn practice_mouse(&mut self, input: &Input, m: &Metrics, skin: &Skin, practice: &mut PracticeDifficulty) {
         if input.pressed {
-            self.practice_drag = (0..PRACTICE_ROWS.len()).find(|&i| input.over(Self::override_row(m, skin, i)));
+            self.practice_drag = (0..PRACTICE_ROWS.len())
+                .find(|&i| input.over(Self::override_row(m, skin, i)))
+                .or_else(|| input.over(Self::pitch_slider(m, skin)).then_some(4))
+                .or_else(|| input.over(Self::rotation_slider(m, skin)).then_some(5));
         }
         if !input.down { self.practice_drag = None; }
         if let Some(i) = self.practice_drag {
-            let (_, min, max) = PRACTICE_ROWS[i];
-            let fraction = ui::slider_value_at(Self::override_row(m, skin, i), input.x);
-            let value = ((min + fraction * (max - min)) * 10.0).round() / 10.0;
-            *[&mut practice.cs, &mut practice.ar, &mut practice.od, &mut practice.hp][i] = (value >= 0.0).then_some(value);
-            if fraction == 0.0 {
-                if i == 1 { practice.ar_lock = false; }
-                if i == 2 { practice.od_lock = false; }
+            match i {
+                0..=3 => {
+                    let (_, min, max) = PRACTICE_ROWS[i];
+                    let fraction = ui::slider_value_at(Self::override_row(m, skin, i), input.x);
+                    let value = ((min + fraction * (max - min)) * 10.0).round() / 10.0;
+                    *[&mut practice.cs, &mut practice.ar, &mut practice.od, &mut practice.hp][i] =
+                        (value >= 0.0).then_some(value);
+                    if fraction == 0.0 {
+                        if i == 1 { practice.ar_lock = false; }
+                        if i == 2 { practice.od_lock = false; }
+                    }
+                }
+                4 => {
+                    let fraction = ui::slider_value_at(Self::pitch_slider(m, skin), input.x);
+                    let raw = PITCH_OFF + fraction * (PITCH_MAX - PITCH_OFF);
+                    let stepped = (raw / PITCH_STEP).round() * PITCH_STEP;
+                    practice.pitch = (fraction > 0.0 && stepped >= PITCH_MIN - 1e-4)
+                        .then_some(stepped.clamp(PITCH_MIN, PITCH_MAX));
+                }
+                5 => {
+                    let fraction = ui::slider_value_at(Self::rotation_slider(m, skin), input.x);
+                    let deg = (fraction * ROTATION_MAX).round().clamp(0.0, ROTATION_MAX);
+                    practice.exp.playfield_rotation = if fraction == 0.0 { 0.0 } else { deg };
+                }
+                _ => {}
             }
         }
     }
@@ -245,12 +568,12 @@ impl ModSelect {
         let any = skin.menu.mods.iter().flatten().find(|s| s.visible());
         let (w, h) = any.map_or((68.0 * unit, 66.0 * unit), |s| (s.w * unit, s.h * unit));
         // A skin with big mod images must not push the speed slider and the
-        // buttons below the grid off the screen.
-        let fit = (m.h * 0.088 / h).min(1.0);
+        // buttons below the grid off the screen, or overflow horizontally.
+        let fit = (m.h * 0.088 / h).min(m.w * 0.9 / (w * 11.0)).min(1.0);
         (w * fit, h * fit)
     }
 
-    fn cells(m: &Metrics, skin: &Skin) -> [Rect; 12] {
+    fn cells(m: &Metrics, skin: &Skin) -> [Rect; 14] {
         let (w, h) = Self::cell_size(m, skin);
         let (gap_x, gap_y) = (w, h * 0.25);
         let x0 = m.w * 0.5 - (w * 6.0 + gap_x * 5.0) * 0.5;
@@ -271,14 +594,23 @@ impl ModSelect {
         [0.0, 1.0].map(|i| Rect::new(m.w * 0.5 - w * 0.5, y0 + i * (h + gap), w, h))
     }
 
-    /// Switch one mod; the others stay, except the one it excludes
-    /// (double time and half time, easy and hard rock).
+    /// Switch one mod; the others stay, except the ones it excludes.
     fn toggle(bit: u32, mods: &mut u32, auto: &mut bool) {
-        const SPEED: u32 = mods::DOUBLE_TIME | mods::NIGHTCORE | mods::HALF_TIME;
+        const SPEED: u32 = mods::DOUBLE_TIME | mods::NIGHTCORE | mods::HALF_TIME | mods::DAYCORE;
         match bit {
             AUTOPLAY => {
                 *auto = !*auto;
-                if *auto { *mods &= !mods::SPUN_OUT; }
+                if *auto {
+                    *mods &= !(mods::SPUN_OUT | mods::RELAX | mods::AUTOPILOT);
+                }
+            }
+            mods::RELAX => {
+                *mods = (*mods & !mods::AUTOPILOT) ^ mods::RELAX;
+                if *mods & mods::RELAX != 0 { *auto = false; }
+            }
+            mods::AUTOPILOT => {
+                *mods = (*mods & !mods::RELAX) ^ mods::AUTOPILOT;
+                if *mods & mods::AUTOPILOT != 0 { *auto = false; }
             }
             mods::SPUN_OUT => {
                 *mods ^= mods::SPUN_OUT;
@@ -299,7 +631,15 @@ impl ModSelect {
                         _ => 0,
                     }
             }
-            mods::HALF_TIME => *mods = (*mods & !SPEED) | (!*mods & mods::HALF_TIME),
+            // Half time goes on to daycore before it goes off (as in McOsu).
+            mods::HALF_TIME => {
+                *mods = (*mods & !SPEED)
+                    | match *mods & (mods::HALF_TIME | mods::DAYCORE) {
+                        0 => mods::HALF_TIME,
+                        mods::HALF_TIME => mods::HALF_TIME | mods::DAYCORE,
+                        _ => 0,
+                    }
+            }
             mods::EASY => *mods = (*mods & !mods::HARD_ROCK) ^ mods::EASY,
             mods::HARD_ROCK => *mods = (*mods & !mods::EASY) ^ mods::HARD_ROCK,
             _ => *mods ^= bit,
@@ -374,10 +714,19 @@ impl ModSelect {
             let c = &GRID[i];
             let available = AVAILABLE & c.bit != 0;
             let on = Self::is_on(c.bit, mods, auto);
-            // Nightcore takes double time's place while it is on.
+            // Nightcore replaces DT, Daycore replaces HT, Perfect replaces SD.
             let nightcore = c.bit == mods::DOUBLE_TIME && mods & mods::NIGHTCORE != 0;
+            let daycore = c.bit == mods::HALF_TIME && mods & mods::DAYCORE != 0;
             let perfect = c.bit == mods::SUDDEN_DEATH && mods & mods::PERFECT != 0;
-            let image_bit = if nightcore { mods::NIGHTCORE } else if perfect { mods::PERFECT } else { c.bit };
+            let image_bit = if nightcore {
+                mods::NIGHTCORE
+            } else if daycore {
+                mods::DAYCORE
+            } else if perfect {
+                mods::PERFECT
+            } else {
+                c.bit
+            };
             let image = MOD_IMAGES.iter().position(|(bit, _)| *bit == image_bit).and_then(|n| skin.menu.mods[n]);
             let (cx, cy) = r.centre();
             let grow = 1.0 + 0.2 * self.grow[i];
@@ -400,26 +749,16 @@ impl ModSelect {
                     );
                     let edge = if on { ui::WHITE } else { [255, 255, 255, 90] };
                     batch.frame(cx - w * 0.5, cy - h * 0.5, w, h, m.px(4.0), (h * 0.05).max(1.0), ui::alpha(edge, fade));
-                    let name = if nightcore { "NC" } else if perfect { "PF" } else { c.name };
+                    let name = if nightcore { "NC" } else if daycore { "DC" } else if perfect { "PF" } else { c.name };
                     ui::centred(batch, cx, cy, ui::em_for(h * 0.34), ui::alpha(ui::WHITE, fade), name);
                 }
-            }
-            if !available && input.over(r) {
-                ui::centred(
-                    batch,
-                    cx,
-                    r.y + r.h + ui::cap(px * 0.6),
-                    px * 0.6,
-                    [200, 200, 200, 255],
-                    "not in rsu yet",
-                );
             }
         }
         let grid = Self::cells(m, skin);
         let [reset, done] = Self::actions(m, skin);
         // How the score is multiplied, between the grid and the buttons.
         let mut line = StackStr::<48>::new();
-        let multiplier = mods::score_ppm(mods) as f64 / 1e6 * if mods & mods::SPUN_OUT != 0 { 0.9 } else { 1.0 };
+        let multiplier = mods::score_ppm(mods) as f64 / 1e6;
         let _ = write!(line, "Score Multiplier: {:.2}X", multiplier);
         let bottom = grid[11].y + grid[11].h;
         ui::centred(batch, m.w * 0.5, bottom + (reset.y - bottom) * 0.28, px, ui::alpha(ui::WHITE, a), line.as_str());
@@ -440,7 +779,6 @@ impl ModSelect {
         let label_px = ui::em_for(reset.h * 0.3).min(px * 1.2);
         ui::button(batch, reset, [150, 40, 40], "1. Reset All Mods", label_px, input.over(reset));
         ui::button(batch, done, [70, 70, 80], "2. Close", label_px, input.over(done));
-
     }
 }
 
@@ -450,7 +788,7 @@ fn practice_od_input(input: &Input, m: &Metrics, skin: &Skin, od: &mut Option<f3
     for &key in input.keys {
         match key {
             ui::KEY_LEFT => *od = Some((od.unwrap_or(5.0) - 0.5).max(0.0)),
-            ui::KEY_RIGHT => *od = Some((od.unwrap_or(5.0) + 0.5).min(10.0)),
+            ui::KEY_RIGHT => *od = Some((od.unwrap_or(5.0) + 0.5).min(PracticeDifficulty::OD_MAX)),
             ui::KEY_BACKSPACE | KEY_1 => *od = None,
             _ => {}
         }
@@ -462,7 +800,7 @@ fn practice_ar_input(input: &Input, m: &Metrics, skin: &Skin, ar: &mut Option<f3
     for &key in input.keys {
         match key {
             ui::KEY_DOWN => *ar = Some((ar.unwrap_or(5.0) - 0.5).max(0.0)),
-            ui::KEY_UP => *ar = Some((ar.unwrap_or(5.0) + 0.5).min(10.0)),
+            ui::KEY_UP => *ar = Some((ar.unwrap_or(5.0) + 0.5).min(PracticeDifficulty::AR_MAX)),
             ui::KEY_BACKSPACE | KEY_1 => *ar = None,
             _ => {}
         }
@@ -500,6 +838,45 @@ impl ModSelect {
             } else { "off" };
             ui::text(batch, row.x + row.w + m.osu(10.0), y, px, colour, shown);
         }
+
+        // Pitch override slider (left) and Playfield Rotation slider (right).
+        {
+            let (area, slider) = Self::extra_override_slot(m, skin, 0);
+            let colour = if practice.pitch.is_some() { ui::WHITE } else { [160, 160, 170, 255] };
+            let label_px = fit_px(px, "Pitch", area.w * 0.23);
+            let y = area.y + (area.h - ui::cap(label_px)) * 0.5;
+            ui::text(batch, area.x, y, label_px, colour, "Pitch");
+            let frac = practice.pitch.map_or(0.0, |v| ((v - PITCH_OFF) / (PITCH_MAX - PITCH_OFF)).clamp(0.0, 1.0));
+            ui::slider(batch, input, slider, frac, self.practice_drag == Some(4));
+            let mut text = StackStr::<16>::new();
+            let shown = if let Some(v) = practice.pitch {
+                let _ = write!(text, "{v:.2}x");
+                text.as_str()
+            } else { "off" };
+            let val_px = fit_px(px, shown, area.w * 0.18);
+            let vy = area.y + (area.h - ui::cap(val_px)) * 0.5;
+            ui::text(batch, slider.x + slider.w + area.w * 0.02, vy, val_px, colour, shown);
+        }
+        {
+            let (area, slider) = Self::extra_override_slot(m, skin, 1);
+            let rot = practice.exp.playfield_rotation;
+            let active = rot.abs() > 1e-4;
+            let colour = if active { ui::WHITE } else { [160, 160, 170, 255] };
+            let label_px = fit_px(px, "Rotation", area.w * 0.23);
+            let y = area.y + (area.h - ui::cap(label_px)) * 0.5;
+            ui::text(batch, area.x, y, label_px, colour, "Rotation");
+            let frac = (rot / ROTATION_MAX).clamp(0.0, 1.0);
+            ui::slider(batch, input, slider, frac, self.practice_drag == Some(5));
+            let mut text = StackStr::<16>::new();
+            let shown = if active {
+                let _ = write!(text, "{rot:.0}deg");
+                text.as_str()
+            } else { "off" };
+            let val_px = fit_px(px, shown, area.w * 0.18);
+            let vy = area.y + (area.h - ui::cap(val_px)) * 0.5;
+            ui::text(batch, slider.x + slider.w + area.w * 0.02, vy, val_px, colour, shown);
+        }
+
         if practice.is_active() {
             ui::centred(batch, m.w * 0.5, Self::cells(m, skin)[0].y - m.osu(12.0), px, ui::WHITE, "PRACTICE - NOT SAVED (Backspace: off)");
         }
@@ -625,7 +1002,7 @@ mod tests {
         practice_od_input(&input(0.0, 0.0, false, &[ui::KEY_RIGHT]), &m, &skin, &mut od);
         assert_eq!(od, Some(5.5));
         for _ in 0..30 { practice_od_input(&input(0.0, 0.0, false, &[ui::KEY_RIGHT]), &m, &skin, &mut od); }
-        assert_eq!(od, Some(10.0));
+        assert_eq!(od, Some(PracticeDifficulty::OD_MAX));
         practice_od_input(&input(0.0, 0.0, false, &[ui::KEY_BACKSPACE]), &m, &skin, &mut od);
         assert_eq!(od, None);
     }
@@ -636,7 +1013,7 @@ mod tests {
             let (m, skin) = (Metrics::new(w, h), Skin::default());
             let mut ar = None;
             for _ in 0..30 { practice_ar_input(&input(0.0, 0.0, false, &[ui::KEY_UP]), &m, &skin, &mut ar); }
-            assert_eq!(ar, Some(10.0));
+            assert_eq!(ar, Some(PracticeDifficulty::AR_MAX));
             for _ in 0..30 { practice_ar_input(&input(0.0, 0.0, false, &[ui::KEY_DOWN]), &m, &skin, &mut ar); }
             assert_eq!(ar, Some(0.0));
             let (x, y) = ModSelect::actions(&m, &skin)[0].centre();
@@ -738,5 +1115,157 @@ mod tests {
         let grid = ModSelect::cells(&m, &skin);
         assert!(row.h > 15.0 && row.y + row.h < grid[0].y && row.y < reset.y);
         assert!(done.y + done.h < m.h);
+    }
+
+    #[test]
+    fn new_mods_and_mutual_exclusions() {
+        let (m, skin) = (Metrics::new(1920.0, 1080.0), Skin::default());
+        let mut s = ModSelect::new();
+        let (mut mods, mut auto, mut rate) = (0u32, false, 0u16);
+        let cells = ModSelect::cells(&m, &skin);
+        let mut click = |s: &mut ModSelect, idx: usize, mods: &mut u32, auto: &mut bool| {
+            let (cx, cy) = cells[idx].centre();
+            s.update(&input(cx, cy, true, &[]), &m, &skin, mods, auto, &mut rate);
+        };
+        // FL (7), TP (12), V2 (13) all toggle cleanly.
+        click(&mut s, 7, &mut mods, &mut auto);
+        assert_eq!(mods & mods::FLASHLIGHT, mods::FLASHLIGHT);
+        click(&mut s, 12, &mut mods, &mut auto);
+        assert_eq!(mods & mods::TARGET, mods::TARGET);
+        click(&mut s, 13, &mut mods, &mut auto);
+        assert_eq!(mods & mods::SCORE_V2, mods::SCORE_V2);
+
+        // RX (8) / AP (9) / AT (11) mutually exclude each other.
+        click(&mut s, 8, &mut mods, &mut auto);
+        assert!(mods & mods::RELAX != 0 && mods & mods::AUTOPILOT == 0 && !auto);
+        click(&mut s, 9, &mut mods, &mut auto);
+        assert!(mods & mods::AUTOPILOT != 0 && mods & mods::RELAX == 0 && !auto);
+        click(&mut s, 11, &mut mods, &mut auto);
+        assert!(auto && mods & (mods::RELAX | mods::AUTOPILOT) == 0);
+        click(&mut s, 8, &mut mods, &mut auto);
+        assert!(mods & mods::RELAX != 0 && !auto);
+        click(&mut s, 11, &mut mods, &mut auto);
+        assert!(auto && mods & mods::RELAX == 0);
+
+        // NF (1) excludes SD/PF (4).
+        click(&mut s, 4, &mut mods, &mut auto);
+        assert_eq!(mods & mods::SUDDEN_DEATH, mods::SUDDEN_DEATH);
+        click(&mut s, 4, &mut mods, &mut auto);
+        assert_eq!(mods & (mods::SUDDEN_DEATH | mods::PERFECT), mods::SUDDEN_DEATH | mods::PERFECT);
+        click(&mut s, 1, &mut mods, &mut auto);
+        assert_eq!(mods & (mods::NO_FAIL | mods::SUDDEN_DEATH | mods::PERFECT), mods::NO_FAIL);
+        click(&mut s, 4, &mut mods, &mut auto);
+        assert_eq!(mods & (mods::NO_FAIL | mods::SUDDEN_DEATH), mods::SUDDEN_DEATH);
+    }
+
+    #[test]
+    fn pitch_and_rotation_sliders_track_and_clear() {
+        for (w, h) in [(800.0, 600.0), (1920.0, 1080.0)] {
+            let (m, skin) = (Metrics::new(w, h), Skin::default());
+            let mut s = ModSelect::new();
+            let mut p = PracticeDifficulty::default();
+
+            let pitch = ModSelect::pitch_slider(&m, &skin);
+            let py = pitch.y + pitch.h * 0.5;
+            s.update_practice(&input(pitch.x + pitch.w - 1.0, py, true, &[]), &m, &skin, &mut p, None);
+            assert_eq!(p.pitch, Some(PITCH_MAX));
+            s.update_practice(&input(pitch.x, py, true, &[]), &m, &skin, &mut p, None);
+            assert_eq!(p.pitch, None);
+
+            let rot = ModSelect::rotation_slider(&m, &skin);
+            let ry = rot.y + rot.h * 0.5;
+            s.update_practice(&input(rot.x + rot.w * 0.5, ry, true, &[]), &m, &skin, &mut p, None);
+            assert!((p.exp.playfield_rotation - 180.0).abs() <= 2.0, "got {}", p.exp.playfield_rotation);
+            s.update_practice(&input(rot.x + rot.w - 1.0, ry, true, &[]), &m, &skin, &mut p, None);
+            assert_eq!(p.exp.playfield_rotation, 360.0);
+            s.update_practice(&input(rot.x, ry, true, &[]), &m, &skin, &mut p, None);
+            assert_eq!(p.exp.playfield_rotation, 0.0);
+        }
+    }
+
+    #[test]
+    fn scrollable_experimental_drawer_toggles_all_mods_and_cyclers() {
+        for (w, h) in [(800.0, 600.0), (1920.0, 1080.0)] {
+            let m = Metrics::new(w, h);
+            let mut s = ModSelect::new();
+            let mut p = PracticeDifficulty::default();
+            // Open drawer from left edge.
+            assert!(s.update_experimental(&input(1.0, h * 0.5, false, &[]), &m, &mut p));
+            let list = ModSelect::experimental_list_rect(&m);
+
+            // Scroll through all 26 mods and toggle each one on.
+            for (i, item) in EXP_MODS.into_iter().enumerate() {
+                let desired_y = list.y + list.h * 0.5;
+                let base_y = m.h * 0.075 + i as f32 * (m.h * 0.06);
+                let max_scroll = ModSelect::experimental_max_scroll(&m);
+                s.exp_scroll = (base_y - desired_y).clamp(0.0, max_scroll);
+                let row = ModSelect::experimental_row(&m, i, s.exp_scroll);
+                assert!(row.y >= list.y - 1.0 && row.y + row.h <= list.y + list.h + 1.0);
+                let click_rect = match item {
+                    ExpMod::Random => ModSelect::experimental_split(row, 0.30).0,
+                    ExpMod::ApproachDifferent => ModSelect::experimental_split(row, 0.34).0,
+                    _ => row,
+                };
+                let (cx, cy) = click_rect.centre();
+                s.update_experimental(&input(cx, cy, true, &[]), &m, &mut p);
+                assert!(item.is_on(&p), "failed to toggle {:?}", item);
+            }
+            // Legacy 5 booleans are synced with practice.exp.
+            assert!(p.flip_left_right && p.exp.flip_left_right);
+            assert!(p.flip_up_down && p.exp.flip_up_down);
+            assert!(p.fading_cursor && p.exp.fading_cursor);
+            assert!(p.no_spinners && p.exp.no_spinners);
+            assert!(p.no_50s && p.exp.no_50s);
+
+            // Random seed reroll button increments seed.
+            let rand_idx = EXP_MODS.iter().position(|&e| e == ExpMod::Random).unwrap();
+            let max_scroll = ModSelect::experimental_max_scroll(&m);
+            s.exp_scroll = (m.h * 0.075 + rand_idx as f32 * (m.h * 0.06) - list.y - list.h * 0.5).clamp(0.0, max_scroll);
+            let rand_sub = ModSelect::experimental_split(ModSelect::experimental_row(&m, rand_idx, s.exp_scroll), 0.30).1;
+            let seed_before = p.exp.random_seed;
+            s.update_experimental(&input(rand_sub.centre().0, rand_sub.centre().1, true, &[]), &m, &mut p);
+            assert_ne!(p.exp.random_seed, seed_before);
+
+            // Approach Different style cycler advances style.
+            let ad_idx = EXP_MODS.iter().position(|&e| e == ExpMod::ApproachDifferent).unwrap();
+            s.exp_scroll = (m.h * 0.075 + ad_idx as f32 * (m.h * 0.06) - list.y - list.h * 0.5).clamp(0.0, max_scroll);
+            let ad_sub = ModSelect::experimental_split(ModSelect::experimental_row(&m, ad_idx, s.exp_scroll), 0.34).1;
+            let style_before = p.exp.approach_different_style;
+            s.update_experimental(&input(ad_sub.centre().0, ad_sub.centre().1, true, &[]), &m, &mut p);
+            assert_eq!(p.exp.approach_different_style, style_before.next());
+
+            // Wheel scrolling moves exp_scroll.
+            s.exp_scroll = 0.0;
+            let wheel = Input { scroll: 2.0, ..input(10.0, h * 0.5, false, &[]) };
+            s.update_experimental(&wheel, &m, &mut p);
+            assert!(s.exp_scroll > 0.0);
+        }
+    }
+
+    #[test]
+    fn layout_has_no_overlap_at_800x600_and_1920x1080() {
+        let overlaps = |a: Rect, b: Rect| {
+            a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+        };
+        for (w, h) in [(800.0, 600.0), (1920.0, 1080.0)] {
+            let (m, skin) = (Metrics::new(w, h), Skin::default());
+            let cells = ModSelect::cells(&m, &skin);
+            for i in 0..cells.len() {
+                assert!(cells[i].x >= 0.0 && cells[i].x + cells[i].w <= w);
+                assert!(cells[i].y >= 0.0 && cells[i].y + cells[i].h <= h);
+                for j in (i + 1)..cells.len() {
+                    assert!(!overlaps(cells[i], cells[j]), "grid cells {i} and {j} overlap at {w}x{h}");
+                }
+            }
+            let pitch = ModSelect::extra_override_slot(&m, &skin, 0).0;
+            let rot = ModSelect::extra_override_slot(&m, &skin, 1).0;
+            let speed = ModSelect::speed_row(&m, &skin);
+            assert!(!overlaps(pitch, rot), "pitch and rotation overlap at {w}x{h}");
+            assert!(pitch.y >= speed.y + speed.h, "extra row overlaps speed row at {w}x{h}");
+            assert!(pitch.y + pitch.h < cells[0].y, "extra row overlaps mod grid at {w}x{h}");
+            let [reset, done] = ModSelect::actions(&m, &skin);
+            assert!(reset.y > cells[13].y + cells[13].h);
+            assert!(done.y + done.h < h);
+        }
     }
 }

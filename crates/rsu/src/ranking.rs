@@ -8,7 +8,7 @@ use crate::skin::{Skin, Sprite, MOD_IMAGES};
 use crate::text::StackStr;
 use crate::ui::{self, Backdrop, Input, Metrics, Rect};
 use std::fmt::Write;
-use rsu_core::game::{Input as GameInput, Summary};
+use rsu_core::game::{HitResult, Input as GameInput, Summary};
 use rsu_core::{mods, Time};
 use rsu_formats::osr::Frame;
 use rsu_gfx::Batch;
@@ -109,10 +109,120 @@ pub fn date_time(unix_time: i64) -> String {
     // localtime_r writes only into `tm`.
     let tm = unsafe {
         let mut tm: libc::tm = std::mem::zeroed();
+        #[cfg(unix)]
         libc::localtime_r(&t, &mut tm);
+        #[cfg(windows)]
+        libc::localtime_s(&mut tm, &t);
         tm
     };
     format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
+}
+
+/// Draw a McOsu-style hit-error scatter graph inside `area`.
+///
+/// Emits nothing when `samples` is empty or `area` is degenerate.
+#[allow(clippy::too_many_arguments, dead_code)]
+pub fn draw_hit_error_graph(
+    batch: &mut Batch,
+    area: Rect,
+    samples: &[crate::play::HitSample],
+    window_300_ms: f32,
+    window_100_ms: f32,
+    window_50_ms: f32,
+    mean_ms: f64,
+    ur: f64,
+    m: &Metrics,
+) {
+    if samples.is_empty() || area.w <= 0.0 || area.h <= 0.0 {
+        return;
+    }
+
+    let radius = m.px(8.0).clamp(4.0, 12.0);
+    // Dark translucent card with subtle border.
+    batch.rrect(area.x, area.y, area.w, area.h, radius, [14, 16, 22, 195]);
+    batch.frame(area.x, area.y, area.w, area.h, radius, m.px(1.5).max(1.0), [255, 255, 255, 45]);
+
+    let pad = m.px(10.0).max(6.0);
+    let header_px = m.px(15.0).clamp(10.0, 22.0);
+    let header_y = area.y + pad;
+    ui::text(batch, area.x + pad, header_y, header_px, [220, 225, 235, 230], "Hit Error");
+
+    let mut header = StackStr::<64>::new();
+    if mean_ms.is_finite() {
+        let _ = write!(header, "Mean: {:+.1}ms", mean_ms);
+    } else {
+        let _ = write!(header, "Mean: --");
+    }
+    if ur.is_finite() && ur >= 0.0 {
+        let _ = write!(header, "  UR: {:.1}", ur);
+    } else {
+        let _ = write!(header, "  UR: --");
+    }
+    ui::right_aligned(batch, area.x + area.w - pad, header_y, header_px, [215, 222, 235, 225], header.as_str());
+
+    let axis_px = m.px(12.0).clamp(8.5, 16.0);
+    let axis_gap = m.px(6.0).max(4.0);
+    let axis_w = ui::text_width(axis_px, "+200ms") + axis_gap;
+    let plot_x = area.x + pad + axis_w;
+    let plot_y = header_y + ui::cap(header_px) + m.px(6.0).max(4.0);
+    let plot_w = (area.x + area.w - pad - plot_x).max(1.0);
+    let plot_h = (area.y + area.h - pad - plot_y).max(1.0);
+    let mid_y = plot_y + plot_h * 0.5;
+    let half_h = plot_h * 0.5;
+
+    let max_ms = window_50_ms.max(window_100_ms).max(window_300_ms).max(50.0);
+
+    // Horizontal colored hit-window bands (50 yellow/amber, 100 green, 300 cyan).
+    for (window, colour) in [
+        (window_50_ms, [220, 175, 60, 32]),
+        (window_100_ms, [80, 210, 110, 38]),
+        (window_300_ms, [80, 185, 255, 45]),
+    ] {
+        let band_half = (window / max_ms).clamp(0.0, 1.0) * half_h;
+        if band_half > 0.0 {
+            batch.rect(plot_x, mid_y - band_half, plot_w, band_half * 2.0, colour);
+        }
+    }
+
+    // 0 ms center line.
+    let center_h = m.px(1.5).max(1.0);
+    batch.rect(plot_x, mid_y - center_h * 0.5, plot_w, center_h, [255, 255, 255, 115]);
+
+    // Vertical early/late axis labels (+XXms / 0 / -XXms).
+    let axis_right = plot_x - axis_gap;
+    let axis_colour = [185, 192, 205, 210];
+    let mut label = StackStr::<16>::new();
+    let _ = write!(label, "+{:.0}ms", max_ms);
+    ui::right_aligned(batch, axis_right, plot_y, axis_px, axis_colour, label.as_str());
+    ui::right_aligned(batch, axis_right, mid_y - ui::cap(axis_px) * 0.5, axis_px, axis_colour, "0");
+    label.clear();
+    let _ = write!(label, "-{:.0}ms", max_ms);
+    ui::right_aligned(batch, axis_right, plot_y + plot_h - ui::cap(axis_px), axis_px, axis_colour, label.as_str());
+
+    // Scatter dots for hits and short vertical red ticks for misses.
+    let dot_r = m.px(2.4).clamp(1.6, 4.0);
+    let miss_w = m.px(2.0).clamp(1.5, 3.0);
+    let miss_h = (plot_h * 0.22).clamp(6.0, 18.0);
+    for sample in samples {
+        let sx = plot_x + sample.time_frac.clamp(0.0, 1.0) * plot_w;
+        match sample.result {
+            HitResult::Hit300 => {
+                let sy = mid_y - (sample.error_ms / max_ms).clamp(-1.0, 1.0) * half_h;
+                batch.disc(sx, sy, dot_r, [90, 205, 255, 230], 0);
+            }
+            HitResult::Hit100 => {
+                let sy = mid_y - (sample.error_ms / max_ms).clamp(-1.0, 1.0) * half_h;
+                batch.disc(sx, sy, dot_r, [100, 235, 130, 230], 0);
+            }
+            HitResult::Hit50 => {
+                let sy = mid_y - (sample.error_ms / max_ms).clamp(-1.0, 1.0) * half_h;
+                batch.disc(sx, sy, dot_r, [255, 210, 80, 230], 0);
+            }
+            HitResult::Miss => {
+                batch.rect(sx - miss_w * 0.5, mid_y - miss_h * 0.5, miss_w, miss_h, [255, 85, 85, 230]);
+            }
+        }
+    }
 }
 
 impl Results {
@@ -183,7 +293,22 @@ impl Results {
     }
 
     pub fn draw(&self, batch: &mut Batch, m: &Metrics, skin: &Skin, backdrop: &Backdrop, input: &Input) {
-        backdrop.draw(batch, m, [0x66, 0x66, 0x66, 255]);
+        self.draw_with_background(batch, m, skin, backdrop, input, true);
+    }
+
+    #[allow(dead_code)]
+    pub fn draw_with_background(
+        &self,
+        batch: &mut Batch,
+        m: &Metrics,
+        skin: &Skin,
+        backdrop: &Backdrop,
+        input: &Input,
+        draw_background: bool,
+    ) {
+        if draw_background {
+            backdrop.draw(batch, m, [0x66, 0x66, 0x66, 255]);
+        }
         let o = &self.outcome;
         let sum = &o.summary;
         let bar_h = m.osu(59.0).floor();
@@ -395,6 +520,101 @@ impl Results {
         }
         draw_back(batch, m, skin, Self::back(m, skin), self.back_hover);
     }
+
+    #[allow(dead_code)]
+    fn hit_error_graph_rect(m: &Metrics) -> Rect {
+        let panel_scale = m.image_scale(622.0, 505.0, 317.0);
+        let panel_right = 622.0 * panel_scale;
+        let [retry, _] = Self::buttons(m);
+        let x = panel_right + m.px(24.0);
+        let right = m.w - m.px(24.0);
+        let y = m.osu(320.0);
+        let bottom = retry.y - m.px(16.0);
+        Rect::new(x, y, (right - x).max(0.0), (bottom - y).max(0.0))
+    }
+
+    #[allow(dead_code)]
+    fn pp_badge_rect(m: &Metrics, text_w: f32) -> Rect {
+        let panel_scale = m.image_scale(622.0, 505.0, 317.0);
+        let min_x = 622.0 * panel_scale + m.px(24.0);
+        let right = m.w - m.px(24.0);
+        let max_w = (right - min_x).max(0.0);
+        let pad_x = m.px(16.0).max(10.0);
+        let w = (text_w + pad_x * 2.0).min(max_w);
+        let h = m.osu(30.0).min(m.px(40.0)).max(m.px(26.0));
+        let y = m.osu(320.0) - h - m.px(10.0);
+        Rect::new(right - w, y, w, h)
+    }
+
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub fn draw_full(
+        &self,
+        batch: &mut Batch,
+        m: &Metrics,
+        skin: &Skin,
+        backdrop: &Backdrop,
+        input: &Input,
+        draw_background: bool,
+        samples: &[crate::play::HitSample],
+        windows_ms: [f32; 3],
+    ) {
+        self.draw_full_with_pp(batch, m, skin, backdrop, input, draw_background, samples, windows_ms, None);
+    }
+
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub fn draw_full_with_pp(
+        &self,
+        batch: &mut Batch,
+        m: &Metrics,
+        skin: &Skin,
+        backdrop: &Backdrop,
+        input: &Input,
+        draw_background: bool,
+        samples: &[crate::play::HitSample],
+        windows_ms: [f32; 3],
+        pp_stars: Option<(f64, f64)>,
+    ) {
+        self.draw_with_background(batch, m, skin, backdrop, input, draw_background);
+        if let Some((pp, stars)) = pp_stars {
+            if stars.is_finite() && stars > 0.0 && pp.is_finite() && pp >= 0.0 {
+                let mut label = StackStr::<64>::new();
+                let _ = write!(label, "{:.0} pp  |  {:.2}*", pp, stars);
+                let px = m.px(19.0).clamp(12.0, 24.0);
+                let pill = Self::pp_badge_rect(m, ui::text_width(px, label.as_str()));
+                if pill.w >= m.px(48.0) && pill.h >= m.px(18.0) {
+                    let radius = (pill.h * 0.35).clamp(4.0, 14.0);
+                    batch.rrect(pill.x, pill.y, pill.w, pill.h, radius, [14, 18, 28, 210]);
+                    batch.frame(pill.x, pill.y, pill.w, pill.h, radius, m.px(1.5).max(1.0), [110, 210, 255, 160]);
+                    let pad = m.px(10.0).max(6.0);
+                    ui::centred(
+                        batch,
+                        pill.x + pill.w * 0.5,
+                        pill.y + pill.h * 0.5,
+                        px,
+                        [215, 240, 255, 255],
+                        ui::fit(px, label.as_str(), (pill.w - pad).max(0.0)),
+                    );
+                }
+            }
+        }
+        if samples.is_empty() {
+            return;
+        }
+        let area = Self::hit_error_graph_rect(m);
+        if area.w >= m.px(160.0) && area.h >= m.px(70.0) {
+            draw_hit_error_graph(
+                batch,
+                area,
+                samples,
+                windows_ms[0],
+                windows_ms[1],
+                windows_ms[2],
+                self.outcome.hit_mean_ms,
+                self.unstable_rate().unwrap_or(0.0),
+                m,
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -561,5 +781,123 @@ mod tests {
         assert_eq!(r.update(&input(watch.x + 5.0, watch.y + 5.0, true, &[]), &m, &skin), ResultsAction::Watch);
         assert_eq!(r.update(&input(5.0, 1075.0, true, &[]), &m, &skin), ResultsAction::Back);
         assert_eq!(r.played.len(), 16);
+    }
+
+    #[test]
+    fn draw_with_background_skips_backdrop_when_disabled() {
+        let (m, skin) = (Metrics::new(1280.0, 720.0), Skin::default());
+        let r = results();
+        let backdrop = Backdrop { w: 1280.0, h: 720.0 };
+        let count = |draw_bg: bool| {
+            let mut store = vec![std::mem::MaybeUninit::<rsu_gfx::Inst>::uninit(); 8192];
+            let mut batch = unsafe { Batch::over(store.as_mut_ptr().cast(), store.len()) };
+            r.draw_with_background(&mut batch, &m, &skin, &backdrop, &input(-1.0, -1.0, false, &[]), draw_bg);
+            batch.len()
+        };
+        assert_eq!(count(true) - count(false), 1, "draw_background=false skips only the backdrop quad");
+    }
+
+    #[test]
+    fn draw_hit_error_graph_omits_empty_samples_and_renders_all_judgement_types() {
+        let m = Metrics::new(1280.0, 720.0);
+        let area = Rect::new(600.0, 480.0, 650.0, 130.0);
+
+        let mut store = vec![std::mem::MaybeUninit::<rsu_gfx::Inst>::uninit(); 4096];
+        let mut batch = unsafe { Batch::over(store.as_mut_ptr().cast(), store.len()) };
+        draw_hit_error_graph(&mut batch, area, &[], 31.5, 75.5, 119.5, 0.0, 0.0, &m);
+        assert_eq!(batch.len(), 0, "empty samples must emit zero primitives");
+
+        let samples = [
+            crate::play::HitSample { time_frac: 0.0, error_ms: -8.0, result: HitResult::Hit300 },
+            crate::play::HitSample { time_frac: 0.33, error_ms: 42.0, result: HitResult::Hit100 },
+            crate::play::HitSample { time_frac: 0.66, error_ms: -95.0, result: HitResult::Hit50 },
+            crate::play::HitSample { time_frac: 1.0, error_ms: 0.0, result: HitResult::Miss },
+        ];
+        let mut batch = unsafe { Batch::over(store.as_mut_ptr().cast(), store.len()) };
+        draw_hit_error_graph(&mut batch, area, &samples, 31.5, 75.5, 119.5, -1.5, 92.4, &m);
+        let items = unsafe { std::slice::from_raw_parts(store.as_ptr().cast::<rsu_gfx::Inst>(), batch.len()) };
+
+        assert!(items.iter().any(|v| v.kind == rsu_gfx::KIND_DISC && v.color == [90, 205, 255, 230]), "Hit300 cyan dot");
+        assert!(items.iter().any(|v| v.kind == rsu_gfx::KIND_DISC && v.color == [100, 235, 130, 230]), "Hit100 green dot");
+        assert!(items.iter().any(|v| v.kind == rsu_gfx::KIND_DISC && v.color == [255, 210, 80, 230]), "Hit50 yellow dot");
+        assert!(items.iter().any(|v| v.kind == rsu_gfx::KIND_RECT && v.color == [255, 85, 85, 230]), "Miss red tick");
+    }
+
+    #[test]
+    fn draw_full_places_graph_cleanly_at_720p_and_1080p_and_skips_when_empty() {
+        let r = results();
+        let skin = Skin::default();
+        let backdrop = Backdrop::default();
+        let inp = input(-1.0, -1.0, false, &[]);
+        let samples = [
+            crate::play::HitSample { time_frac: 0.25, error_ms: 5.0, result: HitResult::Hit300 },
+            crate::play::HitSample { time_frac: 0.75, error_ms: 0.0, result: HitResult::Miss },
+        ];
+
+        for (w, h) in [(1280.0, 720.0), (1920.0, 1080.0)] {
+            let m = Metrics::new(w, h);
+            let graph = Results::hit_error_graph_rect(&m);
+            let panel_right = 622.0 * m.image_scale(622.0, 505.0, 317.0);
+            let [retry, _] = Results::buttons(&m);
+            assert!(graph.x > panel_right, "graph must not overlap left panel at {w}x{h}");
+            assert!(graph.x + graph.w <= w, "graph must fit within window width at {w}x{h}");
+            assert!(graph.y + graph.h < retry.y, "graph must sit above Retry button at {w}x{h}");
+            assert!(graph.w >= m.px(160.0) && graph.h >= m.px(70.0), "graph must have readable size at {w}x{h}");
+
+            let mut store = vec![std::mem::MaybeUninit::<rsu_gfx::Inst>::uninit(); 8192];
+            let mut b_base = unsafe { Batch::over(store.as_mut_ptr().cast(), store.len()) };
+            r.draw_with_background(&mut b_base, &m, &skin, &backdrop, &inp, true);
+            let base_len = b_base.len();
+
+            let mut b_empty = unsafe { Batch::over(store.as_mut_ptr().cast(), store.len()) };
+            r.draw_full(&mut b_empty, &m, &skin, &backdrop, &inp, true, &[], [31.5, 75.5, 119.5]);
+            assert_eq!(b_empty.len(), base_len, "draw_full with empty samples must match draw_with_background");
+
+            let mut b_full = unsafe { Batch::over(store.as_mut_ptr().cast(), store.len()) };
+            r.draw_full(&mut b_full, &m, &skin, &backdrop, &inp, true, &samples, [31.5, 75.5, 119.5]);
+            assert!(b_full.len() > base_len, "draw_full with samples must emit graph primitives");
+        }
+    }
+
+    #[test]
+    fn draw_full_with_pp_renders_clean_badge_at_720p_and_1080p() {
+        let r = results();
+        let skin = Skin::default();
+        let backdrop = Backdrop::default();
+        let inp = input(-1.0, -1.0, false, &[]);
+        let samples = [
+            crate::play::HitSample { time_frac: 0.25, error_ms: 5.0, result: HitResult::Hit300 },
+            crate::play::HitSample { time_frac: 0.75, error_ms: -4.0, result: HitResult::Hit300 },
+        ];
+
+        for (w, h) in [(1280.0, 720.0), (1920.0, 1080.0)] {
+            let m = Metrics::new(w, h);
+            let px = m.px(19.0).clamp(12.0, 24.0);
+            let badge = Results::pp_badge_rect(&m, ui::text_width(px, "342 pp  |  5.84*"));
+            let graph = Results::hit_error_graph_rect(&m);
+            let panel_right = 622.0 * m.image_scale(622.0, 505.0, 317.0);
+            let [retry, _] = Results::buttons(&m);
+
+            assert!(badge.x > panel_right, "PP badge must not overlap left panel at {w}x{h}");
+            assert!(badge.x + badge.w <= w, "PP badge must fit within window width at {w}x{h}");
+            assert!(badge.y + badge.h < graph.y, "PP badge must sit above hit-error graph at {w}x{h}");
+            assert!(badge.y + badge.h < retry.y, "PP badge must sit above buttons at {w}x{h}");
+
+            let mut store = vec![std::mem::MaybeUninit::<rsu_gfx::Inst>::uninit(); 8192];
+            let mut b_none = unsafe { Batch::over(store.as_mut_ptr().cast(), store.len()) };
+            r.draw_full_with_pp(&mut b_none, &m, &skin, &backdrop, &inp, true, &samples, [31.5, 75.5, 119.5], None);
+            let none_len = b_none.len();
+
+            let mut b_zero = unsafe { Batch::over(store.as_mut_ptr().cast(), store.len()) };
+            r.draw_full_with_pp(&mut b_zero, &m, &skin, &backdrop, &inp, true, &samples, [31.5, 75.5, 119.5], Some((100.0, 0.0)));
+            assert_eq!(b_zero.len(), none_len, "stars == 0.0 must not emit PP badge");
+
+            let mut b_pp = unsafe { Batch::over(store.as_mut_ptr().cast(), store.len()) };
+            r.draw_full_with_pp(&mut b_pp, &m, &skin, &backdrop, &inp, true, &samples, [31.5, 75.5, 119.5], Some((342.5, 5.84)));
+            assert!(b_pp.len() > none_len, "valid pp_stars must emit badge primitives at {w}x{h}");
+            let items = unsafe { std::slice::from_raw_parts(store.as_ptr().cast::<rsu_gfx::Inst>(), b_pp.len()) };
+            assert!(items.iter().any(|v| v.color == [14, 18, 28, 210]), "PP badge background emitted");
+            assert!(items.iter().any(|v| v.color == [110, 210, 255, 160]), "PP badge border emitted");
+        }
     }
 }

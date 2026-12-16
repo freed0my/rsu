@@ -10,10 +10,12 @@ mod background;
 mod binds;
 mod browser;
 mod config;
+mod crash;
 mod demo;
 mod fps;
 mod image;
 mod jukebox;
+mod layout_editor;
 mod library;
 mod menu;
 mod modselect;
@@ -22,6 +24,7 @@ mod overlay;
 mod pause;
 mod play;
 mod ranking;
+mod recovery;
 mod scores;
 mod session;
 mod skin;
@@ -34,9 +37,10 @@ use absmap::AbsMap;
 use atlas::Atlas;
 use background::Backgrounds;
 use browser::{Browser, BrowserAction, Group, Sort};
-use config::Config;
+use config::{Config, ScreenMode};
 use demo::Demo;
 use jukebox::{Jukebox, Song};
+use layout_editor::{LayoutEditor, LayoutEditorAction};
 use library::Scan;
 use menu::{MainMenu, MenuAction, MusicView};
 use modselect::ModSelect;
@@ -61,8 +65,8 @@ use rsu_core::{mods, RULESET_VERSION};
 use rsu_formats::md5::hex;
 use rsu_formats::osu::PracticeDifficulty;
 use rsu_gfx::{Gfx, PresentMode, SurfaceHandle, FLAG_AT_CURSOR, PAGE_BACKGROUND, PAGE_UI};
-use rsu_platform::audio_pw::{self, PwOptions};
-use rsu_platform::evdev::{self, CursorSample, InputKind};
+use rsu_platform::audio::{self, OutputOptions};
+use rsu_platform::input::{self, CursorSample, InputKind};
 use rsu_platform::window::{Backend, FrameFeedback, NativeSurface, WinEvent, Window, WindowOptions};
 use rsu_rt::alloc_guard::{CountingAlloc, HotSection};
 use rsu_rt::clock::{now_ns, sleep_until_precise};
@@ -345,7 +349,10 @@ and exits when it is over.
   --bpm N               test pattern: tempo (default 120)
   --beat-offset-ms N    test pattern: time of the first beat in the track
 
+  --borderless          fullscreen without requesting exclusive access (Windows)
+  --exclusive           request exclusive fullscreen on Windows (default)
   --windowed            open a window instead of going fullscreen
+  --safe-mode           isolated settings and cache, windowed FIFO, no audio or evdev
   --x11 | --wayland     force a window backend (default: Wayland if available)
   --flip-left-right     experimental mirrored playfield (direct beatmap only; no saves)
   --flip-up-down        experimental vertical mirror (direct beatmap only; no saves)
@@ -375,6 +382,7 @@ Watching: Left/Right seek 5 s, Up/Down speed, Space pause, Home restart.
 Everywhere: F9 measurements, F10 next present mode, F11 reset measurements.";
 
 struct Args {
+    safe_mode: bool,
     map: Option<String>,
     songs: Option<PathBuf>,
     skin: Option<String>,
@@ -388,7 +396,7 @@ struct Args {
     save_replay: Option<PathBuf>,
     start_ms: Option<f64>,
     speed: Option<f64>,
-    fullscreen: bool,
+    screen_override: Option<ScreenMode>,
     backend: Backend,
     present: Option<PresentMode>,
     fps_cap: Option<u32>,
@@ -405,8 +413,38 @@ struct Args {
     smoke_s: Option<f64>,
 }
 
+#[test]
+fn safe_mode_overrides_conflicting_options() {
+    let args = parse_args_from(["--safe-mode", "--exclusive", "--present", "immediate", "--fps-cap", "0"].into_iter().map(String::from)).unwrap();
+    assert_eq!(args.screen_override, Some(ScreenMode::Windowed));
+    assert!(matches!(args.present, Some(PresentMode::Fifo)));
+    assert_eq!(args.fps_cap, Some(60));
+    assert!(!args.evdev && !args.audio_enabled);
+}
+
+#[test]
+fn recovery_choice() {
+    for (interrupted, accepted) in [(false, true), (true, false), (true, true)] {
+        let mut asked = false;
+        let args = startup_args(interrupted, || { asked = true; accepted });
+        assert_eq!(asked, interrupted);
+        assert_eq!(args.safe_mode, interrupted && accepted);
+    }
+}
+
+fn startup_args(interrupted: bool, ask: impl FnOnce() -> bool) -> Args {
+    let safe = interrupted && ask();
+    parse_args_from(safe.then(|| String::from("--safe-mode")).into_iter())
+        .expect("built-in startup options")
+}
+
 fn parse_args() -> Result<Args, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut a = Args {
+        safe_mode: false,
         map: None,
         songs: None,
         skin: None,
@@ -420,7 +458,7 @@ fn parse_args() -> Result<Args, String> {
         save_replay: None,
         start_ms: None,
         speed: None,
-        fullscreen: true,
+        screen_override: None,
         backend: Backend::Auto,
         present: None,
         fps_cap: None,
@@ -436,15 +474,19 @@ fn parse_args() -> Result<Args, String> {
         audio_enabled: true,
         smoke_s: None,
     };
-    let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().ok_or(format!("{name} needs a value"));
         fn num<T: std::str::FromStr>(name: &str, v: String) -> Result<T, String> {
             v.parse().map_err(|_| format!("{name}: bad number '{v}'"))
         }
         match arg.as_str() {
-            "--windowed" => a.fullscreen = false,
+            "--windowed" => a.screen_override = Some(ScreenMode::Windowed),
+            "--safe-mode" => a.safe_mode = true,
+            "--borderless" => a.screen_override = Some(ScreenMode::Borderless),
+            "--exclusive" => a.screen_override = Some(ScreenMode::Exclusive),
+            #[cfg(target_os = "linux")]
             "--x11" => a.backend = Backend::X11,
+            #[cfg(target_os = "linux")]
             "--wayland" => a.backend = Backend::Wayland,
             "--no-evdev" => a.evdev = false,
             "--no-audio" => a.audio_enabled = false,
@@ -554,6 +596,13 @@ fn parse_args() -> Result<Args, String> {
     }
     if a.mods != 0 && a.replay.is_some() {
         return Err("a replay already carries the mods it was played with".into());
+    }
+    if a.safe_mode {
+        a.screen_override = Some(ScreenMode::Windowed);
+        a.present = Some(PresentMode::Fifo);
+        a.fps_cap = Some(60);
+        a.audio_enabled = false;
+        a.evdev = false;
     }
     Ok(a)
 }
@@ -920,13 +969,13 @@ mod modselect_routing_tests {
         let settings = Settings { songs: None, skin: None, offset_ms: 0.0, music_volume: 1.0, effect_volume: 1.0, beatmap_hitsounds: false, background_dim: 0.0 };
         let map = load_map(&path, &settings, false).unwrap();
         std::fs::remove_file(path).unwrap();
-        let mut current = Current { map, music: None, stable_source: true, mods: mods::HIDDEN | 1024, rate_pct: 0, auto: false, practice: PracticeDifficulty::default() };
+        let mut current = Current { map, music: None, stable_source: true, mods: mods::HIDDEN | (1 << 20), rate_pct: 0, auto: false, practice: PracticeDifficulty::default() };
         let (tx, _rx) = spsc::channel(16);
         let (_clock_tx, clock_rx) = seqlock::channel(ClockModel::INVALID);
         let (_retired_tx, retired_rx) = spsc::channel(16);
         let mut transport = Transport::new(tx, clock_rx, retired_rx, false, 0);
         let play = retry_play(&mut current, &settings, &mut transport, 0);
-        assert_eq!(play.mods, mods::HIDDEN, "Flashlight cannot be recorded as a live mod");
+        assert_eq!(play.mods, mods::HIDDEN, "Unsupported stable mods cannot be recorded as live mods");
         assert_eq!(current.mods, mods::HIDDEN);
         let replay_path = std::env::temp_dir().join(format!("rsu-retry-foreign-{}.tkr", std::process::id()));
         let outcome = finish_play(&play, Some(&replay_path), "retry");
@@ -1012,14 +1061,30 @@ fn draw_modselect(selection: &ModSelect, list: &Browser, covered: bool, batch: &
 }
 
 fn main() {
-    let args = match parse_args() {
+    let mut args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
             eprintln!("rsu: {e}");
             std::process::exit(2);
         }
     };
-    if let Err(e) = run(args) {
+    let session = if args.safe_mode { None } else { recovery::begin() };
+    // Never block a scripted or explicitly configured launch with a dialog.
+    if std::env::args_os().len() == 1 {
+        args = startup_args(session.as_ref().is_some_and(|s| s.interrupted), recovery::ask);
+    }
+    if args.safe_mode {
+        if let Err(e) = recovery::isolate() {
+            eprintln!("rsu: cannot isolate Safe Mode: {e}");
+            std::process::exit(1);
+        }
+    }
+    crash::install();
+    let result = run(args);
+    if let Some(session) = session {
+        session.finish();
+    }
+    if let Err(e) = result {
         eprintln!("rsu: {e}");
         std::process::exit(1);
     }
@@ -1254,13 +1319,15 @@ fn begin_play(
     }
     transport.load(current.music.clone(), music_start, Some(map.samples.clone()));
     transport.set_paused(false, now);
+    transport.apply_mod_audio(current.mods, current.practice.pitch);
     transport.set_speed(current.speed(), now);
     transport.seek(0.0, now);
     // The auto mod is a perfect play, watched.
     let watching_recording = playback.is_some();
     let playback = playback.or_else(|| current.auto.then(|| perfect_play(&chart, current.mods)));
+    let rules = current.practice.rules();
     let mut sounds = map.sounds.clone();
-    if current.practice.no_spinners {
+    if rules.no_spinners {
         let mut raw: Vec<_> = map.beatmap.objects.iter().collect();
         raw.sort_by(|a, b| a.time_ms.total_cmp(&b.time_ms));
         sounds.objects = raw.into_iter().zip(sounds.objects).filter_map(|(object, cues)|
@@ -1283,9 +1350,14 @@ fn begin_play(
     if watching_recording {
         play.practice.fading_cursor = false;
         play.practice.no_50s = false;
-    } else if current.practice.no_50s {
-        play.game.enable_live_no_50s();
+        play.practice.exp.fading_cursor = false;
+        play.practice.exp.no_50s = false;
+    } else {
+        play.game.set_experimental(rules);
+        play.set_experimental(rules);
     }
+    let attrs = rsu_core::pp::DifficultyAttributes::compute(&play.chart, current.mods, current.speed());
+    play.set_difficulty(attrs, current.speed());
     play
 }
 
@@ -1315,11 +1387,20 @@ fn draw_game_cursor(batch: &mut rsu_gfx::Batch, skin: &Skin, unit: f32, cursor_o
 fn frame_cursor(screen: &Screen, field: &Field, script: Option<(f32, f32)>, physical: (f32, f32), paused: bool) -> (f32, f32) {
     match (screen, script) {
         (Screen::Play(play), _) if play.playback.is_some() && !paused => play.display_cursor(field),
+        (Screen::Play(play), _) if !paused && play.experimental().fps => field.to_screen(256.0, 192.0),
+        (Screen::Play(play), _) if !paused && play.mods & mods::AUTOPILOT != 0 => {
+            if let Some((x, y)) = play.game.autopilot_cursor(play.now) {
+                field.to_screen(rsu_core::from_fx(x), rsu_core::from_fx(y))
+            } else {
+                physical
+            }
+        }
         (_, Some(position)) => position,
         _ => physical,
     }
 }
 
+#[cfg(test)]
 fn fading_cursor_opacity(enabled: bool, paused: bool, combo: u32) -> f32 {
     if enabled && !paused { 1.0 - (combo as f32 / 50.0).clamp(0.0, 1.0) } else { 1.0 }
 }
@@ -1374,6 +1455,8 @@ fn remember(config: &mut Config, now: &Tunables, at_start: &Tunables, view: Opti
     if now.replay_smooth_trail != at_start.replay_smooth_trail {
         config.replay_smooth_trail = now.replay_smooth_trail;
     }
+    config.screen_mode = now.screen_mode;
+    config.performance = now.performance;
     if now.fps_cap != at_start.fps_cap {
         config.fps_cap = Some(now.fps_cap);
     }
@@ -1389,6 +1472,9 @@ fn remember(config: &mut Config, now: &Tunables, at_start: &Tunables, view: Opti
     if now.binds != at_start.binds {
         config.binds = now.binds;
     }
+    if now.extra != at_start.extra {
+        config.extra = now.extra;
+    }
     if let Some((sort, group)) = view {
         config.sort = Some(sort.name().into());
         config.group = Some(group.name().into());
@@ -1398,8 +1484,30 @@ fn remember(config: &mut Config, now: &Tunables, at_start: &Tunables, view: Opti
     }
 }
 
+fn upload_backdrop(gfx: &mut Gfx, decoded: background::Decoded) -> Res<Backdrop> {
+    let Some(image) = decoded.image else { return Ok(Backdrop::default()) };
+    gfx.upload(PAGE_BACKGROUND, image.w as u32, image.h as u32, &image.rgba)?;
+    Ok(Backdrop { w: image.w as f32, h: image.h as f32 })
+}
+
+#[test]
+fn screen_mode_cli_overrides_only_this_launch() {
+    let saved = Config::parse("screen_mode = windowed");
+    let mode = |flags: &[&str]| parse_args_from(flags.iter().map(|s| s.to_string())).unwrap()
+        .screen_override.unwrap_or(saved.screen_mode);
+    assert_eq!(mode(&[]), ScreenMode::Windowed);
+    assert_eq!(mode(&["--exclusive"]), ScreenMode::Exclusive);
+    assert_eq!(mode(&["--exclusive", "--borderless"]), ScreenMode::Borderless);
+    assert_eq!(mode(&["--exclusive", "--windowed"]), ScreenMode::Windowed);
+    assert_eq!(Config::parse("").screen_mode, ScreenMode::Exclusive);
+}
+
 fn run(args: Args) -> Res<()> {
     let mut config = Config::load();
+    let mode = args.screen_override.unwrap_or(if cfg!(windows) { config.screen_mode } else { ScreenMode::default() });
+    let fullscreen = mode != ScreenMode::Windowed;
+    #[cfg(windows)]
+    if !args.safe_mode { config.performance.apply(); }
     let mut settings = session::settings(
         &Overrides {
             songs: args.songs.clone(),
@@ -1483,12 +1591,15 @@ fn run(args: Args) -> Res<()> {
         replay_smooth_trail: config.replay_smooth_trail,
         songselect_top: config.songselect_top,
         songselect_bottom: config.songselect_bottom,
+        screen_mode: config.screen_mode,
+        performance: config.performance,
         fps_cap: args.fps_cap.or(config.fps_cap).unwrap_or(1000),
         beatmap_hitsounds: settings.beatmap_hitsounds,
         // The measurements are the subject of the test pattern; elsewhere
         // they are one key away.
         show_overlay: pattern.is_some(),
         binds: config.binds,
+        extra: config.extra,
     };
     let tun_at_start = tun;
     let mut applied = tun;
@@ -1515,8 +1626,8 @@ fn run(args: Args) -> Res<()> {
         retired_tx,
     );
     let pw = if args.audio_enabled {
-        let opts = PwOptions { sample_rate: SAMPLE_RATE, channels: 2, quantum: args.quantum };
-        match audio_pw::start(opts, move |out, t| {
+        let opts = OutputOptions { sample_rate: SAMPLE_RATE, channels: 2, quantum: args.quantum };
+        match audio::start(opts, move |out, t| {
             mixer.process(out, Cycle { now_ns: t.now_ns, delay_frames: t.delay_frames })
         }) {
             Ok(pw) => Some(pw),
@@ -1531,8 +1642,9 @@ fn run(args: Args) -> Res<()> {
     let mut transport = Transport::new(cmd_tx, clock_rx, retired_rx, pw.is_some(), now_ns());
 
     // ---- input -----------------------------------------------------------
+    #[cfg(target_os = "linux")]
     let mut input = if args.evdev {
-        match evdev::start() {
+        match input::start() {
             Ok(i) if !i.devices.is_empty() => Some(i),
             Ok(_) => {
                 eprintln!(
@@ -1549,22 +1661,47 @@ fn run(args: Args) -> Res<()> {
     } else {
         None
     };
+    #[cfg(windows)]
+    let mut window = Window::open(&WindowOptions {
+        title: "rsu".into(), fullscreen, size: (1280,720), backend: args.backend,
+    })?;
+    #[cfg(windows)]
+    let mut input = if args.evdev && std::env::var("RSU_RAW_INPUT").as_deref() == Ok("1") {
+        let NativeSurface::Win32 { hwnd, .. } = window.native();
+        input::start(hwnd as usize).map_err(|e| {
+            eprintln!("rsu: Raw Input unavailable ({e}); using Win32 events");
+        }).ok()
+    } else { None };
     if let Some(i) = &input {
         for d in &i.devices {
             eprintln!("rsu: input {:?}: {}", d.kind, d.name);
         }
     }
+    #[cfg(windows)]
+    let relative = std::env::var("RSU_RAW_MOUSE").as_deref() == Ok("1");
+    #[cfg(windows)]
+    if let Some(i) = input.as_ref().filter(|_| relative) {
+        let (w,h) = window.size();
+        i.set_relative_bounds(w,h);
+    }
     let evdev_keys = input.as_ref().is_some_and(|i| i.has_keyboard());
 
     // ---- window and renderer --------------------------------------------
+    #[cfg(not(windows))]
     let mut window = Window::open(&WindowOptions {
         title: "rsu".into(),
-        fullscreen: args.fullscreen,
+        fullscreen,
         size: (1280, 720),
         backend: args.backend,
     })?;
     let surface = match window.native() {
+        #[cfg(windows)]
+        NativeSurface::Win32 { hinstance, hwnd } => SurfaceHandle::Win32 {
+            hinstance, hwnd, exclusive: mode == ScreenMode::Exclusive,
+        },
+        #[cfg(target_os = "linux")]
         NativeSurface::Wayland { display, surface } => SurfaceHandle::Wayland { display, surface },
+        #[cfg(target_os = "linux")]
         NativeSurface::Xcb { connection, window } => SurfaceHandle::Xcb { connection, window },
     };
     // SAFETY: `gfx` is declared after `window`, so it is dropped first and
@@ -1581,6 +1718,12 @@ fn run(args: Args) -> Res<()> {
     // ---- images: the font first, so that it stays put when the skin on
     // top of it is exchanged. The images of the menus have an atlas of
     // their own.
+    // Decode the direct-launch background in parallel with font and skin loading.
+    let backgrounds = Backgrounds::new();
+    let mut wanted_picture = current.as_ref().filter(|_| pattern.is_none()).and_then(|cur| cur.map.background.clone());
+    if let Some(path) = &wanted_picture {
+        backgrounds.request(path.clone());
+    }
     let (mut atlas, mut ui_atlas) = (Atlas::new(), Atlas::new());
     match text::system_font().map(|data| text::Font::rasterise(&data, &mut atlas)) {
         Some(Ok(font)) => text::install(font),
@@ -1594,10 +1737,11 @@ fn run(args: Args) -> Res<()> {
     gfx.upload(PAGE_UI, rsu_gfx::ATLAS_SIZE, ui_atlas.rows(), ui_atlas.pixels())?;
 
     // ---- the first screen --------------------------------------------------
-    let backgrounds = Backgrounds::new();
-    // The background that was asked for, and the one that is showing.
-    let mut wanted_picture: Option<PathBuf> = None;
-    let mut backdrop = Backdrop::default();
+    // Finish the synchronous Vulkan upload before starting the playback clock.
+    let mut backdrop = match wanted_picture.as_ref().and_then(|_| backgrounds.wait_initial()) {
+        Some(decoded) => upload_backdrop(&mut gfx, decoded)?,
+        None => Backdrop::default(),
+    };
     let mut browser: Option<Browser> = None;
     let sort_at_start = config.sort.as_deref().and_then(Sort::named).unwrap_or(Sort::DateAdded);
     let group_at_start = config.group.as_deref().and_then(Group::named).unwrap_or(Group::None);
@@ -1615,10 +1759,6 @@ fn run(args: Args) -> Res<()> {
                 let pos = play.timeline_frames((ms * 1000.0) as i64);
                 transport.seek(pos.clamp(0.0, play.timeline_frames(play.end_time())), now);
             }
-        }
-        if let Some(picture) = &cur.map.background {
-            wanted_picture = Some(picture.clone());
-            backgrounds.request(picture.clone());
         }
         Screen::Play(play)
     } else {
@@ -1639,8 +1779,13 @@ fn run(args: Args) -> Res<()> {
     let mut last_results: Option<Box<Results>> = None;
 
     let mut absmap = AbsMap::new();
-    absmap.configure(input.as_ref().map_or(&[], |i| i.devices.as_slice()), args.fullscreen.then(|| gfx.extent()));
+    absmap.configure(input.as_ref().map_or(&[], |i| i.devices.as_slice()), fullscreen.then(|| gfx.extent()));
     let mut metrics = Metrics::new();
+    #[cfg(windows)]
+    let early_wait = std::env::var("RSU_EARLY_WAIT").as_deref() == Ok("1");
+    #[cfg(not(windows))]
+    let early_wait = false;
+    if early_wait { eprintln!("queue_wait=early"); }
     let display_latency_ns = (args.display_latency_ms.max(0.0) * 1e6) as u64;
     let mut win_events: Vec<WinEvent> = Vec::with_capacity(256);
     let mut focused = false;
@@ -1672,6 +1817,11 @@ fn run(args: Args) -> Res<()> {
     let mut ctrl_down = false;
     let mut shift_down = [false; 2];
     let mut fps_meter = fps::FpsMeter::default();
+    let mut layout_editor: Option<LayoutEditor> = None;
+    let mut last_hit_samples: Vec<play::HitSample> = Vec::new();
+    let mut last_windows_ms: [f32; 3] = [50.0, 100.0, 150.0];
+    let mut last_pp_stars: Option<(f64, f64)> = None;
+    let mut scrubbing_drag = false;
     let script = key_script();
     let mut script_at = 0;
     // Where the script has put the pointer, and for how many more frames
@@ -1691,6 +1841,8 @@ fn run(args: Args) -> Res<()> {
                 sleep_until_precise(next_frame, 60_000);
             }
         }
+        #[cfg(windows)]
+        gfx.reflex_begin();
         if let Some(limit) = args.smoke_s {
             quit |= (now_ns() - started) as f64 / 1e9 >= limit;
         }
@@ -1699,7 +1851,7 @@ fn run(args: Args) -> Res<()> {
         let (w, h) = gfx.extent();
         let field = Field::new(w as f32, h as f32);
         let ui_metrics = ui::Metrics::new(w as f32, h as f32);
-        let fullscreen_size = args.fullscreen.then_some((w, h));
+        let fullscreen_size = fullscreen.then_some((w, h));
         let paused = pause.is_some();
         let mut keys_len = 0;
         let mut scrolled = 0.0f32;
@@ -1722,7 +1874,7 @@ fn run(args: Args) -> Res<()> {
                         match ev.kind {
                             InputKind::Motion => {
                                 let sample = CursorSample { t_ns: ev.t_ns, x: ev.x, y: ev.y, dev: ev.dev };
-                                absmap.on_sample(sample);
+                                if !cfg!(windows) || sample.dev != 2 { absmap.on_sample(sample); }
                                 let last = &mut last_motion_ns[ev.dev as usize % 32];
                                 if *last != 0 {
                                     metrics.pointer_interval.record(ev.t_ns - *last);
@@ -1799,19 +1951,28 @@ fn run(args: Args) -> Res<()> {
         // While evdev drives the cursor, window pointer events are echoes
         // of samples the game already has, with worse timestamps.
         let window_pointer = !metrics.cursor_source.is_evdev();
+        #[cfg(windows)]
+        let window_pointer = window_pointer && !input.as_ref().is_some_and(|i| i.latest.read().dev == 2);
         let window_text = window.has_text();
         for ev in &win_events {
             match *ev {
                 WinEvent::CloseRequested => quit = true,
                 WinEvent::Resized(w, h) => {
                     gfx.resize(w, h);
+                    #[cfg(windows)]
+                    if let Some(i) = input.as_ref().filter(|_| relative) { i.set_relative_bounds(w,h); }
                     let devices = input.as_ref().map_or(&[][..], |i| i.devices.as_slice());
-                    absmap.configure(devices, args.fullscreen.then_some((w, h)));
+                    absmap.configure(devices, fullscreen.then_some((w, h)));
                 }
                 WinEvent::Focus(f) => {
+                    #[cfg(windows)]
+                    gfx.fullscreen_focus(f);
                     lost_focus |= focused && !f;
                     focused = f;
                     if let Some(i) = &input {
+                        #[cfg(windows)]
+                        i.set_focus(f);
+                        #[cfg(not(windows))]
                         i.focused.store(f, Ordering::Relaxed);
                     }
                     if !f {
@@ -1856,11 +2017,15 @@ fn run(args: Args) -> Res<()> {
         // A stable replay's trail is baked into the batch, unlike the live
         // late-latched pointer. Wait *before* sampling its map time so a slow
         // previous GPU frame cannot age the whole replay picture in flight.
-        // Native replays and live play keep their existing late-latch order.
-        if matches!(&screen, Screen::Play(play) if play.playback.as_ref().is_some_and(|pb| pb.visual.is_some())) {
+        // Optional Windows experiment: finish the fence wait before the second
+        // input drain. Keep the live cursor latch immediately before submit.
+        let wait_first = early_wait || matches!(&screen, Screen::Play(play) if play.playback.as_ref().is_some_and(|pb| pb.visual.is_some()));
+        let before_wait = if wait_first { now_ns() } else { 0 };
+        if wait_first {
             gfx.wait_previous()?;
         }
         let t_acquired = now_ns();
+        let early_ns = if wait_first { t_acquired - before_wait } else { 0 };
         // Before the hot section: libwayland allocates for the request.
         // It attaches to this frame's commit, made inside submit_present.
         let asked = window.request_feedback(frame_tag);
@@ -1878,10 +2043,9 @@ fn run(args: Args) -> Res<()> {
         last_frame_ns = now;
 
         // What the options changed in the last frame takes effect.
-        if tun != applied {
-            if tun.master != applied.master || tun.music != applied.music {
-                transport.set_music_gain(tun.master * tun.music);
-            }
+        let eff_master = tun.master * if focused { 1.0 } else { tun.extra.master_inactive };
+        if tun != applied || lost_focus {
+            transport.set_music_gain(eff_master * tun.music);
             settings.music_volume = tun.music;
             settings.effect_volume = tun.effects;
             settings.offset_ms = tun.offset_ms as f64;
@@ -1889,7 +2053,29 @@ fn run(args: Args) -> Res<()> {
             settings.background_dim = tun.dim;
             applied = tun;
         }
-        let effect_gain = tun.effects * tun.master;
+        let effect_gain = tun.effects * eff_master;
+        menu.apply_settings(&tun.extra);
+        if let Some(list) = &mut browser {
+            list.apply_settings(&tun.extra);
+        }
+        if let Screen::Play(play) = &mut screen {
+            play.set_settings(tun.extra);
+            if play.playback.is_none() {
+                let mut r = play.game.experimental();
+                if r.notelock_type != tun.extra.notelock_type
+                    || r.drain_type != tun.extra.drain_type
+                    || r.drain_kill != tun.extra.drain_kill
+                    || r.suddendeath_restart != tun.extra.mod_suddendeath_restart
+                {
+                    r.notelock_type = tun.extra.notelock_type;
+                    r.drain_type = tun.extra.drain_type;
+                    r.drain_kill = tun.extra.drain_kill;
+                    r.suddendeath_restart = tun.extra.mod_suddendeath_restart;
+                    play.game.set_experimental(r);
+                    play.set_experimental(r);
+                }
+            }
+        }
 
         let mut next: Option<Transition> = None;
         // The sound the menus make in this frame.
@@ -1925,16 +2111,17 @@ fn run(args: Args) -> Res<()> {
             } else if k.code == ui::KEY_F2 && k.pressed {
                 shift_at_f2 = Some(shift_down[0] || shift_down[1]);
             }
-            // Ctrl+O: the options, from wherever they can be reached (McOsu
-            // `toggleOptionsMenu`).
+            // Ctrl+O: the options, from wherever they can be reached (including Pause).
             if k.pressed && ctrl_down && !alt_down && k.code == KEY_O && next.is_none() {
-                let reachable = matches!(&screen, Screen::Menu | Screen::Select | Screen::Results(_));
+                let reachable = matches!(&screen, Screen::Menu | Screen::Select | Screen::Results(_))
+                    || (matches!(&screen, Screen::Play(_)) && pause.is_some());
                 if options.is_some() {
                     next = Some(Transition::CloseOptions);
                 } else if reachable {
                     next = Some(Transition::OpenOptions);
                 }
             }
+            let bound = |action| binds::is(&tun.binds, action, k.code);
             if k.pressed {
                 if ui_len < ui_keys.len() {
                     ui_keys[ui_len] = k.code;
@@ -1945,14 +2132,51 @@ fn run(args: Args) -> Res<()> {
                 if !window_text && !ctrl_down {
                     ui_text.extend(ui::key_char(k.code));
                 }
-                match k.code {
-                    KEY_F9 => tun.show_overlay = !tun.show_overlay,
-                    KEY_F11 => metrics.reset(),
-                    KEY_F10 => next = Some(Transition::NextPresentMode),
-                    _ => {}
+                let shift_held = shift_down[0] || shift_down[1];
+                if (shift_held && k.code == 15 && tun.extra.hud_shift_tab_toggles_everything)
+                    || bound(binds::TOGGLE_HUD)
+                {
+                    tun.extra.draw_hud = !tun.extra.draw_hud;
+                } else if bound(binds::DISABLE_MOUSE_BUTTONS) {
+                    tun.extra.disable_mousebuttons = !tun.extra.disable_mousebuttons;
+                    let msg = if tun.extra.disable_mousebuttons { "Mouse buttons disabled" } else { "Mouse buttons enabled" };
+                    notice.show(now, ui::WHITE, format_args!("{msg}"));
+                } else if bound(binds::VOLUME_UP) {
+                    tun.master = ((tun.master + 0.05) * 100.0).round().clamp(0.0, 100.0) / 100.0;
+                    volume.poke(now);
+                } else if bound(binds::VOLUME_DOWN) {
+                    tun.master = ((tun.master - 0.05) * 100.0).round().clamp(0.0, 100.0) / 100.0;
+                    volume.poke(now);
+                } else if bound(binds::BOSS_KEY) && matches!(&screen, Screen::Play(_)) && !paused && next.is_none() {
+                    next = Some(Transition::Pause);
+                } else if bound(binds::TOGGLE_MODSELECT) && options.is_none() && next.is_none() {
+                    if modselect.is_some() {
+                        next = Some(Transition::CloseMods);
+                    } else if matches!(&screen, Screen::Select) || (matches!(&screen, Screen::Play(_)) && pause.is_some()) {
+                        next = Some(Transition::OpenMods);
+                    }
+                } else if bound(binds::RANDOM_BEATMAP) && matches!(&screen, Screen::Select) && options.is_none() && modselect.is_none() {
+                    if k.code != ui::KEY_F2 && ui_len < ui_keys.len() {
+                        ui_keys[ui_len] = ui::KEY_F2;
+                        ui_len += 1;
+                    }
+                } else if k.code == 63 && matches!(&screen, Screen::Select) && options.is_none() && modselect.is_none() && layout_editor.is_none() {
+                    if let (Some(path), Some(old)) = (settings.songs.clone(), &browser) {
+                        let mut b = Browser::new(Some(Scan::start(path)), old.sort);
+                        b.set_group(old.group);
+                        b.apply_settings(&tun.extra);
+                        browser = Some(b);
+                        notice.show(now, ui::WHITE, format_args!("Rescanning beatmaps..."));
+                    }
+                } else {
+                    match k.code {
+                        KEY_F9 => tun.show_overlay = !tun.show_overlay,
+                        KEY_F11 => metrics.reset(),
+                        KEY_F10 => next = Some(Transition::NextPresentMode),
+                        _ => {}
+                    }
                 }
             }
-            let bound = |action| binds::is(&tun.binds, action, k.code);
             // Ctrl+R is a quick retry too, held as long.
             quick_retry_key(
                 &mut retry_since,
@@ -1960,7 +2184,10 @@ fn run(args: Args) -> Res<()> {
                 bound(binds::QUICK_RETRY) || (ctrl_down && !alt_down && k.code == KEY_R),
                 k,
             );
-            let hit_key = if bound(binds::LEFT_CLICK) || bound(binds::LEFT_CLICK_2) {
+            let is_mouse_btn = (0x110..=0x117).contains(&k.code);
+            let hit_key = if live && tun.extra.disable_mousebuttons && is_mouse_btn {
+                None
+            } else if bound(binds::LEFT_CLICK) || bound(binds::LEFT_CLICK_2) {
                 Some(Button::K1)
             } else if bound(binds::RIGHT_CLICK) || bound(binds::RIGHT_CLICK_2) {
                 Some(Button::K2)
@@ -1980,8 +2207,10 @@ fn run(args: Args) -> Res<()> {
                     if live && bound(binds::SMOKE) {
                         smoke_held = k.pressed;
                     }
-                    // Enter always skips; Space does when nothing else uses it.
-                    skip_key |= k.pressed && (k.code == ui::KEY_ENTER || (live && k.code == KEY_SPACE));
+                    // Enter always skips; Space / Skip bind does during live play.
+                    skip_key |= k.pressed
+                        && (k.code == ui::KEY_ENTER
+                            || (live && (k.code == KEY_SPACE || bound(binds::SKIP_CUTSCENE))));
                     hit_down |= k.pressed && hit_key.is_some();
                     if let Some(button) = hit_key {
                         if k.pressed && pressed_len < pressed_at.len() {
@@ -1995,6 +2224,20 @@ fn run(args: Args) -> Res<()> {
                         // The pause key does what Esc does.
                         let code = if bound(binds::GAME_PAUSE) { KEY_ESC } else { k.code };
                         match code {
+                            c if bound(binds::QUICK_SAVE) && c == k.code && live => {
+                                let saved = play.quick_save();
+                                let sec = (saved / 1_000_000).max(0);
+                                notice.show(now, ui::WHITE, format_args!("Checkpoint saved ({}:{:02})", sec / 60, sec % 60));
+                            }
+                            c if bound(binds::QUICK_LOAD) && c == k.code && live && clock.valid => {
+                                if let Some(target) = play.quick_load() {
+                                    transport.seek(play.timeline_frames(target), now);
+                                    let sec = (target / 1_000_000).max(0);
+                                    notice.show(now, ui::WHITE, format_args!("Checkpoint loaded ({}:{:02})", sec / 60, sec % 60));
+                                } else {
+                                    notice.show(now, ui::WHITE, format_args!("No checkpoint saved (press F6)"));
+                                }
+                            }
                             c if bound(binds::INCREASE_OFFSET) && c == k.code => play.nudge_offset(1),
                             c if bound(binds::DECREASE_OFFSET) && c == k.code => play.nudge_offset(-1),
                             // A play given on the command line, and one that
@@ -2069,9 +2312,9 @@ fn run(args: Args) -> Res<()> {
         };
         // The wheel is the volume where it has nothing to scroll, and
         // everywhere with Alt held.
-        let covered = options.is_some() || modselect.is_some();
+        let covered = options.is_some() || modselect.is_some() || layout_editor.is_some();
         let wheel_is_volume = match &screen {
-            Screen::Play(_) => !paused,
+            Screen::Play(_) => !paused && !tun.extra.disable_mousewheel,
             Screen::Menu => !covered,
             Screen::Select | Screen::Results(_) => alt_down,
             _ => false,
@@ -2130,13 +2373,19 @@ fn run(args: Args) -> Res<()> {
             }
             Screen::Play(play) => {
                 if let Some(menu) = &mut pause {
-                    match menu.update(&ui_input, &ui_metrics, &skin) {
-                        PauseAction::Continue => next = Some(Transition::Resume),
-                        PauseAction::Retry => next = Some(Transition::Retry),
-                        PauseAction::Quit => next = Some(Transition::Leave),
-                        PauseAction::None => {}
+                    if modselect.is_none() {
+                        match menu.update(&ui_input, &ui_metrics, &skin) {
+                            PauseAction::Continue => next = Some(Transition::Resume),
+                            PauseAction::Retry => next = Some(Transition::Retry),
+                            PauseAction::Quit => next = Some(Transition::Leave),
+                            PauseAction::None => {
+                                if menu.take_mods_clicked() {
+                                    next = Some(Transition::OpenMods);
+                                }
+                            }
+                        }
                     }
-                } else if live && !oneshot && lost_focus && next.is_none() {
+                } else if live && !oneshot && lost_focus && tun.extra.pause_on_focus_loss && next.is_none() {
                     next = Some(Transition::Pause);
                 }
                 if matches!(next, Some(Transition::Pause)) && clock.valid {
@@ -2146,6 +2395,22 @@ fn run(args: Args) -> Res<()> {
                     play.queue_button(&clock, now, Button::K2, false);
                 }
                 if clock.valid && !paused {
+                    let want_scrub = (ctrl_down && alt_down) || (!live && (pointer_y > h as f32 * 0.84 || scrubbing_drag));
+                    play.scrubbing_visible = want_scrub;
+                    if !down {
+                        scrubbing_drag = false;
+                    }
+                    if play.scrubbing_visible && tun.extra.draw_scrubbing_timeline && (pressed || (down && scrubbing_drag)) {
+                        if let Some(target_t) = play.timeline_time_at(pointer_x, pointer_y, w as f32, h as f32) {
+                            scrubbing_drag = true;
+                            if live {
+                                let landed = play.scrub_to(target_t);
+                                transport.seek(play.timeline_frames(landed), now);
+                            } else {
+                                transport.seek(play.timeline_frames(target_t), now);
+                            }
+                        }
+                    }
                     // The skip button: a key, or a click on it.
                     let on_button = (pressed || hit_down)
                         && Play::skip_rect(&skin, w as f32, h as f32).contains(pointer_x, pointer_y);
@@ -2179,6 +2444,21 @@ fn run(args: Args) -> Res<()> {
                     play.view_speed = transport.speed as f32;
                     play.view_paused = transport.paused;
                     play.update(&clock, now);
+                    if live && !paused {
+                        let exp = play.experimental();
+                        if exp.timewarp {
+                            let base_speed = current.as_ref().map_or(1.0, |c| c.speed());
+                            let target_speed = base_speed * play.dynamic_speed_multiplier(play.now);
+                            if (target_speed - transport.speed).abs() > 0.005 {
+                                transport.set_speed(target_speed, now);
+                            }
+                        }
+                        if exp.endless && play.game.is_finished_for_endless(play.now) {
+                            play.game.reset_for_endless_loop();
+                            play.done = false;
+                            transport.seek(0.0, now);
+                        }
+                    }
                     for cue in play.cues() {
                         match cue.at {
                             Some(at) => transport.play_at(&cue.sound, effect_gain, at),
@@ -2187,7 +2467,15 @@ fn run(args: Args) -> Res<()> {
                     }
                     transport.set_loops(play.loops(), effect_gain);
                     metrics.hit_error = *play.hit_error();
-                    next = play_transition(next, pause.is_some(), play.retry_requested, play.failed, play.done);
+                    let sd_restart = live
+                        && play.failed
+                        && play.experimental().suddendeath_restart
+                        && (play.mods & (mods::SUDDEN_DEATH | mods::PERFECT) != 0);
+                    next = if sd_restart {
+                        Some(Transition::Retry)
+                    } else {
+                        play_transition(next, pause.is_some(), play.retry_requested, play.failed, play.done)
+                    };
                 }
             }
             Screen::Results(results) => {
@@ -2222,9 +2510,11 @@ fn run(args: Args) -> Res<()> {
             match &mut screen {
                 Screen::Pattern(demo) => demo.draw(batch, wf, hf, now),
                 Screen::Menu => {
-                    if let Some(background) = skin.menu.background.filter(|s| s.visible() && s.h > 0.0) {
-                        let scale = (wf / background.w).max(hf / background.h);
-                        background.draw(batch, wf * 0.5, hf * 0.5, scale, ui::WHITE);
+                    if menu.draw_background {
+                        if let Some(background) = skin.menu.background.filter(|s| s.visible() && s.h > 0.0) {
+                            let scale = (wf / background.w).max(hf / background.h);
+                            background.draw(batch, wf * 0.5, hf * 0.5, scale, ui::WHITE);
+                        }
                     }
                     // The square beats with the song that is playing.
                     let beat = jukebox.beat_phase(&clock, now);
@@ -2236,14 +2526,27 @@ fn run(args: Args) -> Res<()> {
                     }
                 }
                 Screen::Play(play) => {
-                    let lit = ((1.0 - tun.dim).clamp(0.0, 1.0) * 255.0) as u8;
-                    backdrop.draw(batch, &ui_metrics, [lit, lit, lit, 255]);
+                    if tun.extra.draw_beatmap_background {
+                        let eff_dim = (tun.dim * play.break_dim_factor()).clamp(0.0, 1.0);
+                        let lit = ((1.0 - eff_dim) * 255.0) as u8;
+                        backdrop.draw(batch, &ui_metrics, [lit, lit, lit, 255]);
+                    }
                     play.draw(batch, &skin, wf, hf);
                     if let Some(menu) = &pause {
                         menu.draw(batch, &ui_metrics, &skin, &ui_input);
                     }
                 }
-                Screen::Results(results) => results.draw(batch, &ui_metrics, &skin, &backdrop, &below),
+                Screen::Results(results) => results.draw_full_with_pp(
+                    batch,
+                    &ui_metrics,
+                    &skin,
+                    &backdrop,
+                    &below,
+                    tun.extra.draw_ranking_background,
+                    &last_hit_samples,
+                    last_windows_ms,
+                    last_pp_stars,
+                ),
                 Screen::Done => {}
             }
             if let (Some(selection), Some(list)) = (&modselect, &browser) {
@@ -2257,10 +2560,57 @@ fn run(args: Args) -> Res<()> {
                     OptionsAction::ApplySongs => next = Some(Transition::SetSongs),
                     OptionsAction::None => {}
                 }
+                if let Some(msg) = panel.take_imported_mcosu() {
+                    notice.show(now, ui::WHITE, format_args!("{msg}"));
+                    if !panel.player_name.is_empty() {
+                        config.player_name = Some(panel.player_name.clone());
+                    }
+                    if !panel.songs.is_empty() && settings.songs.as_ref().map(|p| p.display().to_string()).as_deref() != Some(panel.songs.as_str()) {
+                        next = Some(Transition::SetSongs);
+                    }
+                }
+                if panel.take_edit_layout() {
+                    if !matches!(screen, Screen::Select) {
+                        screen = Screen::Select;
+                    }
+                    layout_editor = Some(LayoutEditor::new(tun.extra.layout, tun.songselect_top, tun.songselect_bottom));
+                }
+            }
+            if let (Some(editor), Some(list)) = (&mut layout_editor, &browser) {
+                let r = list.layout_rects(&ui_metrics, &skin);
+                let l = tun.extra.layout;
+                let blocks = [
+                    ("Map List", r.map_list, true),
+                    ("Scoreboard", r.scoreboard, l.show_scores),
+                    ("Metadata", r.metadata, l.show_metadata),
+                    ("Search", r.search, l.show_search),
+                    ("Filters", r.filters, l.show_filters),
+                    ("Bottom Bar", r.bottom_bar, l.show_bottom_buttons),
+                ];
+                match editor.frame(
+                    batch,
+                    &ui_input,
+                    &ui_metrics,
+                    &blocks,
+                    &mut tun.extra.layout,
+                    &mut tun.songselect_top,
+                    &mut tun.songselect_bottom,
+                ) {
+                    LayoutEditorAction::Apply => {
+                        layout_editor = None;
+                        remember(&mut config, &tun, &tun_at_start, None);
+                        notice.show(now, ui::WHITE, format_args!("Song Select layout saved"));
+                    }
+                    LayoutEditorAction::Cancel => {
+                        layout_editor = None;
+                        notice.show(now, ui::WHITE, format_args!("Layout changes cancelled"));
+                    }
+                    LayoutEditorAction::None => {}
+                }
             }
             notice.draw(batch, &ui_metrics, now);
             volume.draw(batch, &ui_metrics, now, [tun.master, tun.music, tun.effects]);
-            if !tun.show_overlay && !matches!(screen, Screen::Pattern(_)) {
+            if tun.extra.draw_fps && !tun.show_overlay && !matches!(screen, Screen::Pattern(_)) {
                 fps_meter.draw(batch, &ui_metrics, now);
                 // The first seconds of a map: what the display runs at.
                 if let (Screen::Play(play), Some(hz)) = (&screen, window.refresh_hz()) {
@@ -2291,38 +2641,55 @@ fn run(args: Args) -> Res<()> {
             // Both replay formats sample the displayed cursor's recorded
             // path, never the physical mouse. The same map time feeds the
             // objects and cursor, independent of seek, pause and render FPS.
-            let cursor_opacity = match &screen {
-                Screen::Play(play) => fading_cursor_opacity(play.practice.fading_cursor, paused || play.view_paused, play.game.combo()),
-                _ => 1.0,
+            let hide_live_cursor = matches!(&screen, Screen::Play(_)) && live && !paused && tun.extra.hide_cursor_during_gameplay;
+            let cursor_opacity = if hide_live_cursor {
+                0.0
+            } else {
+                match &screen {
+                    Screen::Play(play) => play.fading_cursor_opacity(paused || play.view_paused),
+                    _ => 1.0,
+                }
+            };
+            let cursor_scale = match &screen {
+                Screen::Play(play) if tun.extra.automatic_cursor_size => {
+                    tun.cursor_scale * (rsu_core::from_fx(play.chart.radius) / 36.48).clamp(0.4, 2.5)
+                }
+                _ => tun.cursor_scale,
             };
             let replay = match &screen {
                 Screen::Play(play) if !paused => play.playback.as_ref().map(|pb| (play, pb)),
                 _ => None,
             };
             if let Some((play, pb)) = replay {
-                let field = Field::new(wf, hf);
-                let unit = hf / 768.0 * tun.cursor_scale;
-                let sprite = skin.cursor_trail.as_ref();
-                let mut stamp = |(x, y), alpha| {
-                    let (x, y) = field.to_screen(x, y);
-                    draw_replay_trail_stamp(batch, sprite, x, y, unit, alpha, cursor_opacity);
-                };
-                if tun.replay_smooth_trail {
-                    pb.trail(play.now, &mut stamp);
-                } else {
-                    let joined = skin.cursor_middle.is_some();
-                    let width = sprite.map_or(14.0, |s| s.w) * unit;
-                    let spacing = width / (2.5 * tun.cursor_scale.max(1.0) * field.scale.max(0.001));
-                    pb.skin_trail(play.now, joined, spacing, &mut stamp);
+                if tun.extra.draw_cursor_trail {
+                    let field = Field::new(wf, hf);
+                    let unit = hf / 768.0 * cursor_scale;
+                    let sprite = skin.cursor_trail.as_ref();
+                    let mut stamp = |(x, y), alpha| {
+                        let (x, y) = field.to_screen(x, y);
+                        draw_replay_trail_stamp(batch, sprite, x, y, unit, alpha, cursor_opacity);
+                    };
+                    if tun.replay_smooth_trail {
+                        pb.trail(play.now, &mut stamp);
+                    } else {
+                        let joined = skin.cursor_middle.is_some();
+                        let width = sprite.map_or(14.0, |s| s.w) * unit;
+                        let spacing = width / (2.5 * cursor_scale.max(1.0) * field.scale.max(0.001));
+                        pb.skin_trail(play.now, joined, spacing, &mut stamp);
+                    }
                 }
-            } else if !trail.is_empty() {
-                trail.draw(batch, skin.cursor_trail.as_ref(), hf / 768.0 * tun.cursor_scale, now, cursor_opacity);
+            } else if tun.extra.draw_cursor_trail && !trail.is_empty() && !hide_live_cursor {
+                trail.draw(batch, skin.cursor_trail.as_ref(), hf / 768.0 * cursor_scale, now, cursor_opacity);
             }
             if !smoke.is_empty() {
                 smoke.draw(batch, skin.cursor_smoke.as_ref(), hf / 768.0, now, 1.0);
             }
-            draw_game_cursor(batch, &skin, hf / 768.0 * tun.cursor_scale, cursor_opacity);
+            if !hide_live_cursor {
+                draw_game_cursor(batch, &skin, hf / 768.0 * cursor_scale, cursor_opacity);
+            }
         }
+        #[cfg(windows)]
+        gfx.reflex_render();
         let t_built = now_ns();
         // What the frame did, as a sound: a switch thrown, or the way on
         // or back that was taken.
@@ -2357,8 +2724,12 @@ fn run(args: Args) -> Res<()> {
 
         // ---- step 5: let the previous frame leave the GPU, then latch the
         // newest cursor sample: after everything else, right before submit.
-        gfx.wait_previous()?;
-        let t_waited = now_ns();
+        let t_waited = if wait_first {
+            t_recorded
+        } else {
+            gfx.wait_previous()?;
+            now_ns()
+        };
         let latest = input.as_ref().map(|i| i.latest.read());
         let cursor = absmap.cursor(latest, devices, fullscreen_size, t_waited);
         let (x, y) = frame_cursor(&screen, &field, script_pointer, (cursor.x, cursor.y), paused);
@@ -2399,11 +2770,13 @@ fn run(args: Args) -> Res<()> {
         if asked {
             metrics.screen.sent(sent);
         }
+        #[cfg(windows)]
+        metrics.sample_to_present.record(t_done - now);
         metrics.stages(
-            t_acquired - t_start,
+            t_acquired - t_start - early_ns,
             t_built - t_acquired,
             t_recorded - t_built,
-            t_waited - t_recorded,
+            t_waited - t_recorded + early_ns,
             t_done - t_waited,
         );
         metrics.gpu_exec(gfx.last_gpu_ns());
@@ -2432,13 +2805,7 @@ fn run(args: Args) -> Res<()> {
         }
         if let Some(decoded) = backgrounds.poll() {
             if wanted_picture.as_ref() == Some(&decoded.path) {
-                backdrop = match decoded.image {
-                    Some(image) => {
-                        gfx.upload(PAGE_BACKGROUND, image.w as u32, image.h as u32, &image.rgba)?;
-                        Backdrop { w: image.w as f32, h: image.h as f32 }
-                    }
-                    None => Backdrop::default(),
-                };
+                backdrop = upload_backdrop(&mut gfx, decoded)?;
                 if let Some(list) = &mut browser {
                     list.backdrop_age = 0.0;
                 }
@@ -2461,7 +2828,12 @@ fn run(args: Args) -> Res<()> {
                     list.next_song(now);
                 }
             }
-            let speed = mods::speed_with(list.mods, list.rate_pct);
+            let (speed, preview_mods, preview_pitch) = if tun.extra.beatmap_preview_mods_live {
+                (mods::speed_with(list.mods, list.rate_pct), list.mods, list.practice.pitch)
+            } else {
+                (1.0, 0, None)
+            };
+            transport.apply_mod_audio(preview_mods, preview_pitch);
             let beat = list.beat();
             if let (Some(m), true) = (list.preview_due(now), transport.has_audio()) {
                 let dir = m.path.parent().unwrap_or(Path::new("."));
@@ -2498,8 +2870,36 @@ fn run(args: Args) -> Res<()> {
                 menu.open = true;
                 screen = Screen::Menu;
             }
-            Some(Transition::OpenMods) => modselect = Some(ModSelect::new()),
-            Some(Transition::CloseMods) => modselect = None,
+            Some(Transition::OpenMods) => {
+                if let (Some(cur), Some(list)) = (&current, &mut browser) {
+                    if matches!(screen, Screen::Play(_)) {
+                        list.mods = cur.mods;
+                        list.rate_pct = cur.rate_pct;
+                        list.auto = cur.auto;
+                        list.practice = cur.practice;
+                    }
+                }
+                modselect = Some(ModSelect::new());
+            }
+            Some(Transition::CloseMods) => {
+                modselect = None;
+                if matches!(screen, Screen::Play(_)) && pause.is_some() {
+                    if let (Some(cur), Some(list)) = (&mut current, &browser) {
+                        let changed = cur.mods != list.mods
+                            || cur.rate_pct != list.rate_pct
+                            || cur.auto != list.auto
+                            || cur.practice != list.practice;
+                        if changed {
+                            cur.mods = list.mods;
+                            cur.rate_pct = list.rate_pct;
+                            cur.auto = list.auto;
+                            cur.practice = list.practice;
+                            pause = None;
+                            screen = Screen::Play(begin_play(cur, None, &settings, &mut transport, now_ns()));
+                        }
+                    }
+                }
+            }
             Some(Transition::OpenOptions) => {
                 // Rsu's own look first, then the installed skins by name.
                 let mut skins = vec![("rsu (no skin)".to_string(), None)];
@@ -2513,10 +2913,18 @@ fn run(args: Args) -> Res<()> {
                 }
                 let at = skins.iter().position(|s| s.1 == settings.skin).unwrap_or(0);
                 let songs = settings.songs.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
-                options = Some(Options::new(skins, at, songs, gfx.present_mode().name()));
+                let mut panel = Options::new(skins, at, songs, gfx.present_mode().name());
+                let name = config.player_name.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| std::env::var("USER").unwrap_or_default());
+                panel.set_player_name(name);
+                options = Some(panel);
             }
             Some(Transition::CloseOptions) => {
-                options = None;
+                if let Some(panel) = options.take() {
+                    let trimmed = panel.player_name.trim();
+                    if !trimmed.is_empty() {
+                        config.player_name = Some(trimmed.to_string());
+                    }
+                }
                 let sort = browser
                     .as_ref()
                     .map(|b| (b.sort, b.group))
@@ -2625,6 +3033,12 @@ fn run(args: Args) -> Res<()> {
                             Some((replay, frames)) => (replay.inputs, frames, replay.end_time),
                             None => (Vec::new(), None, 0),
                         };
+                        last_hit_samples.clear();
+                        let score_rate = mods::speed_with(score.mods, score.rate_pct);
+                        let score_chart = map.chart_for(score.mods);
+                        let score_attrs = rsu_core::pp::DifficultyAttributes::compute(&score_chart, score.mods, score_rate);
+                        let score_perf = rsu_core::pp::Performance::compute(&score_attrs, &score_chart, score.summary, score.mods, score_rate);
+                        last_pp_stars = Some((score_perf.pp, score_attrs.stars));
                         screen = Screen::Results(Box::new(Results {
                             outcome: Outcome {
                                 summary: score.summary,
@@ -2713,7 +3127,16 @@ fn run(args: Args) -> Res<()> {
                             };
                         } else {
                             let outcome = finish_play(&play, None, stem);
-                            let player = std::env::var("USER").unwrap_or_default();
+                            last_hit_samples = play.hit_samples().to_vec();
+                            last_windows_ms = [play.window_300_ms(), play.window_100_ms(), play.hit_window_50_ms()];
+                            let play_rate = mods::speed_with(play.mods, play.rate_pct);
+                            let play_perf = rsu_core::pp::Performance::compute(&play.difficulty, &play.chart, outcome.summary, play.mods, play_rate);
+                            last_pp_stars = Some((play_perf.pp, play.difficulty.stars));
+                            let player = config
+                                .player_name
+                                .clone()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| std::env::var("USER").unwrap_or_default());
                             if let (Some(path), Some(list)) = (&outcome.replay_path, &mut browser) {
                                 list.add_score(Score {
                                     md5: play.map_md5,

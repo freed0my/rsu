@@ -4,6 +4,7 @@
 use crate::clock::{ClockModel, Dll};
 use crate::handoff::{Handoff, Retired};
 use crate::stream::{Stream, StreamReader};
+use crate::stretch::TimeStretcher;
 use crate::{CHANNELS, SAMPLE_RATE};
 use std::sync::Arc;
 use rsu_rt::{seqlock, spsc};
@@ -60,8 +61,17 @@ pub enum AudioCmd {
     SetSamples(Handoff<[Arc<[f32]>]>),
     /// Jump to a timeline position, in frames.
     Seek(f64),
-    /// Playback rate; 1.0 is normal. Pitch follows the rate.
+    /// Playback rate; 1.0 is normal. Pitch follows the rate unless
+    /// [`AudioCmd::PreservePitch`] is enabled.
     Speed(f64),
+    /// Pitch multiplier; 1.0 is normal. With [`AudioCmd::PreservePitch(true)`],
+    /// `Speed` changes tempo independently while `Pitch` sets the pitch
+    /// multiplier (e.g. `1.5` for Nightcore or user pitch override).
+    Pitch(f64),
+    /// When `true`, [`AudioCmd::Speed`] time-stretches music without shifting
+    /// pitch (unless [`AudioCmd::Pitch`] is != 1.0). When `false` (default),
+    /// `Speed` resamples like classic playback / Nightcore.
+    PreservePitch(bool),
     Pause(bool),
 }
 
@@ -159,7 +169,12 @@ pub struct Mixer {
     /// on a seek. At speed 1 it advances one frame per output frame.
     pos: f64,
     speed: f64,
+    pitch: f64,
+    preserve_pitch: bool,
+    stretcher: TimeStretcher,
     paused: bool,
+    // Output frames left to prime a discontinuity, never a blocking wait.
+    prime_left: usize,
     next_beat: f64,
     beat_index: u64,
     voices: [Voice; VOICES],
@@ -188,7 +203,11 @@ impl Mixer {
             dll: Dll::new(SAMPLE_RATE),
             pos: 0.0,
             speed: 1.0,
+            pitch: 1.0,
+            preserve_pitch: false,
+            stretcher: TimeStretcher::new(),
             paused: false,
+            prime_left: SAMPLE_RATE as usize / 4,
             next_beat,
             beat_index: 0,
             voices: [Voice { age: 0, step: 0.0, gain: 0.0, active: false }; VOICES],
@@ -280,6 +299,8 @@ impl Mixer {
                     }
                     self.music = music.map(|h| StreamReader::attach(unsafe { h.into_arc() }));
                     self.cfg.music_start = start;
+                    self.prime_left = SAMPLE_RATE as usize / 4;
+                    self.stretcher.reset();
                 }
                 AudioCmd::SetSamples(table) => {
                     // SAFETY: as above.
@@ -296,6 +317,8 @@ impl Mixer {
                 AudioCmd::MetronomeGain(g) => self.cfg.metronome_gain = g,
                 AudioCmd::Seek(pos) => {
                     self.pos = pos.max(0.0).round();
+                    self.prime_left = SAMPLE_RATE as usize / 4;
+                    self.stretcher.reset();
                     jumped = true;
                 }
                 AudioCmd::Speed(speed) => {
@@ -306,8 +329,17 @@ impl Mixer {
                     }
                     jumped = true;
                 }
+                AudioCmd::Pitch(pitch) => {
+                    self.pitch = pitch.clamp(0.25, 4.0);
+                }
+                AudioCmd::PreservePitch(preserve) => {
+                    self.preserve_pitch = preserve;
+                }
                 AudioCmd::Pause(paused) => {
                     self.paused = paused;
+                    if paused {
+                        self.stretcher.reset();
+                    }
                     jumped = true;
                 }
             }
@@ -325,50 +357,51 @@ impl Mixer {
             }
         }
 
+        // Request the actual track window before committing the audible clock.
+        // During the lead-in the decoder can work while the timeline advances.
+        let start = self.cfg.music_start as f64;
+        let lookbehind = if self.preserve_pitch && (self.speed - 1.0).abs() > 1e-4 { 2048.0 } else { 0.0 };
+        let first = (self.pos - start - lookbehind).max(0.0).floor() as u64;
+        let end = self.pos + frames as f64 * self.speed - start;
+        let last = (end.max(0.0).ceil() as u64).saturating_add(1);
+        let window = self.music.as_mut().map(|music| music.window(first, last));
+        let mut priming = false;
+        if self.prime_left != 0 && !self.paused && end > 0.0 {
+            if window.as_ref().is_some_and(|w| !w.buffered(first, last.saturating_add(2048))) {
+                self.prime_left = self.prime_left.saturating_sub(frames);
+                priming = true;
+                self.dll.restart(SAMPLE_RATE as f64 * rate);
+            } else {
+                self.prime_left = 0;
+            }
+        }
+        let rate = if priming { 0.0 } else { rate };
+
         // The first sample written in this cycle becomes audible
         // `delay_frames` from `now_ns`, so at `now_ns` the listener hears
         // what was written `delay` output frames ago.
         let delay = if cycle.delay_frames >= 0.0 { cycle.delay_frames } else { frames as f64 };
-        let model = self.dll.update(cycle.now_ns, self.pos - delay * rate, delay, frames as u32);
+        let model = if priming {
+            ClockModel { pos0: self.pos, t0_ns: cycle.now_ns, ..ClockModel::INVALID }
+        } else {
+            self.dll.update(cycle.now_ns, self.pos - delay * rate, delay, frames as u32)
+        };
         self.clock_tx.write(model);
 
         out.fill(0.0);
-        if let Some(music) = &mut self.music {
-            // The track frames this cycle reads (the timeline runs ahead of
-            // the track by the lead-in). Asked for even while paused, so the
-            // decoder gets ready for wherever a seek went.
-            let start = self.cfg.music_start as f64;
-            let first = (self.pos - start).max(0.0).floor() as u64;
-            let last = (self.pos + frames as f64 * rate - start).max(0.0).ceil() as u64 + 1;
-            let mut w = music.window(first, last);
+        if let Some(mut w) = window {
             let g = self.cfg.music_gain;
-            if rate == 1.0 && self.pos.fract() == 0.0 {
-                // Normal playback: a straight copy.
-                let pos = self.pos as i64 - self.cfg.music_start as i64;
-                for (i, frame) in out.chunks_exact_mut(CHANNELS).enumerate() {
-                    let p = pos + i as i64;
-                    if p >= 0 {
-                        let [l, r] = w.frame(p as u64);
-                        frame[0] = l * g;
-                        frame[1] = r * g;
-                    }
-                }
-            } else if rate > 0.0 {
-                // Another speed: read the track at a fractional step.
-                // Linear interpolation is rough but cheap; pitch follows.
-                for (i, frame) in out.chunks_exact_mut(CHANNELS).enumerate() {
-                    let p = self.pos + i as f64 * rate - start;
-                    if p < 0.0 {
-                        continue;
-                    }
-                    let (k, f) = (p as u64, p.fract() as f32);
-                    let (a, b) = (w.frame(k), w.frame(k + 1));
-                    frame[0] = (a[0] + (b[0] - a[0]) * f) * g;
-                    frame[1] = (a[1] + (b[1] - a[1]) * f) * g;
-                }
+            if rate > 0.0 {
+                let eff_pitch = if self.preserve_pitch { self.pitch } else { rate * self.pitch };
+                self.stretcher.set_tempo(rate);
+                self.stretcher.set_pitch(eff_pitch);
+                let track_pos = self.pos - start;
+                self.stretcher.process_from(track_pos, g, out, |p| {
+                    if p >= 0 { w.frame(p as u64) } else { [0.0; 2] }
+                });
             }
             if w.missing && rate > 0.0 {
-                music.underrun();
+                if let Some(music) = &self.music { music.underrun(); }
             }
         }
 
@@ -807,5 +840,130 @@ mod tests {
         let expect = (3000.0 - 1.0) * 64.0 - 192.0;
         assert!((c.pos_at(t - 1_333_333) - expect).abs() < 0.5, "{}", c.pos_at(t - 1_333_333));
         assert_eq!(c.quantum, 64);
+    }
+
+    fn sine_track(freq: f64, frames: usize) -> Arc<Stream> {
+        let samples: Vec<f32> = (0..frames)
+            .flat_map(|n| {
+                let s = (std::f64::consts::TAU * freq * n as f64 / SAMPLE_RATE as f64).sin() as f32 * 0.6;
+                [s, s]
+            })
+            .collect();
+        track(samples)
+    }
+
+    fn estimate_mono_freq_hz(mono: &[f32], skip: usize) -> f64 {
+        let mut crossings = Vec::new();
+        for i in skip..(mono.len() - 1) {
+            if mono[i] <= 0.0 && mono[i + 1] > 0.0 {
+                let frac = -mono[i] / (mono[i + 1] - mono[i]);
+                crossings.push(i as f64 + frac as f64);
+            }
+        }
+        assert!(crossings.len() >= 10, "too few zero-crossings: {}", crossings.len());
+        let periods = (crossings.len() - 1) as f64;
+        let span = crossings.last().unwrap() - crossings.first().unwrap();
+        SAMPLE_RATE as f64 * periods / span
+    }
+
+    #[test]
+    fn preserve_pitch_keeps_frequency_and_clock_accurate_for_dt_and_ht() {
+        let freq = 440.0;
+        for speed in [1.5, 0.75] {
+            let music = sine_track(freq, SAMPLE_RATE as usize * 3);
+            let (mut m, mut tx, clock) = mixer(MixerConfig {
+                music: Some(music),
+                music_start: 0,
+                music_gain: 1.0,
+                metronome: None,
+                metronome_gain: 0.0,
+                samples: Arc::new([]),
+            });
+            tx.push(AudioCmd::PreservePitch(true)).unwrap();
+            tx.push(AudioCmd::Speed(speed)).unwrap();
+
+            let mut t = 1_000_000_000u64;
+            let cycles = 750; // 48_000 output frames = 1.0 s
+            let out = run(&mut m, &mut t, cycles);
+
+            assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+            let est = estimate_mono_freq_hz(&out, 2048);
+            assert!(
+                (est - freq).abs() < 6.0,
+                "speed={speed}: expected ~{freq} Hz, got {est:.2} Hz"
+            );
+
+            // ClockModel must reflect exact map-time rate (`48000 * speed` frames/s).
+            let c = clock.read();
+            let expected_rate = SAMPLE_RATE as f64 * speed;
+            assert!(
+                (c.rate * 1e9 - expected_rate).abs() < 60.0,
+                "speed={speed}: clock rate {} vs expected {expected_rate}",
+                c.rate * 1e9
+            );
+            let expected_pos = (cycles - 1) as f64 * 64.0 * speed;
+            assert!(
+                (c.pos_at(t - 1_333_333) - expected_pos).abs() < 4.0,
+                "speed={speed}: clock pos {} vs expected {expected_pos}",
+                c.pos_at(t - 1_333_333)
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_pitch_shifts_frequency_without_disturbing_clock() {
+        let freq = 440.0;
+        let music = sine_track(freq, SAMPLE_RATE as usize * 3);
+        let (mut m, mut tx, clock) = mixer(MixerConfig {
+            music: Some(music),
+            music_start: 0,
+            music_gain: 1.0,
+            metronome: None,
+            metronome_gain: 0.0,
+            samples: Arc::new([]),
+        });
+        let mut t = 1_000_000_000u64;
+        run(&mut m, &mut t, 10);
+        let epoch_before = clock.read().epoch;
+
+        tx.push(AudioCmd::PreservePitch(true)).unwrap();
+        tx.push(AudioCmd::Pitch(1.25)).unwrap();
+
+        let out = run(&mut m, &mut t, 750);
+        assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        let est = estimate_mono_freq_hz(&out, 4096);
+        assert!((est - 550.0).abs() < 12.0, "expected ~550 Hz, got {est:.2} Hz");
+
+        // Changing Pitch / PreservePitch must not bump the clock epoch or rate.
+        let c = clock.read();
+        assert_eq!(c.epoch, epoch_before);
+        assert!((c.rate * 1e9 - SAMPLE_RATE as f64).abs() < 50.0);
+    }
+
+    #[test]
+    fn dynamic_timewarp_speed_ramps_stay_bounded_and_clock_consistent() {
+        let music = sine_track(440.0, SAMPLE_RATE as usize * 3);
+        let (mut m, mut tx, clock) = mixer(MixerConfig {
+            music: Some(music),
+            music_start: 0,
+            music_gain: 1.0,
+            metronome: None,
+            metronome_gain: 0.0,
+            samples: Arc::new([]),
+        });
+        tx.push(AudioCmd::PreservePitch(true)).unwrap();
+        let mut t = 1_000_000_000u64;
+        let mut buf = [0.0f32; 64 * CHANNELS];
+        let mut expected_pos = 0.0f64;
+        for step in 0..200 {
+            let speed = 0.75 + (step as f64 / 200.0) * 0.75; // 0.75x -> 1.5x
+            tx.push(AudioCmd::Speed(speed)).unwrap();
+            m.process(&mut buf, Cycle { now_ns: t, delay_frames: 0.0 });
+            assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+            let c = clock.read();
+            assert!((c.pos_at(t) - expected_pos).abs() < 1e-6);
+            expected_pos += 64.0 * speed;
+            t += 1_333_333;
+        }
     }
 }

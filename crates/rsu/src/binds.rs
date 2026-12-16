@@ -16,7 +16,7 @@ const fn action(label: &'static str, key: &'static str, default: u32) -> Action 
     Action { label, key, default }
 }
 
-pub const COUNT: usize = 9;
+pub const COUNT: usize = 19;
 
 /// McOsu's keys, with its defaults; one that is not bound is 0.
 pub const ACTIONS: [Action; COUNT] = [
@@ -29,6 +29,16 @@ pub const ACTIONS: [Action; COUNT] = [
     action("Quick retry (hold)", "key_quick_retry", 14),
     action("Increase local offset", "key_increase_local_offset", 78),
     action("Decrease local offset", "key_decrease_local_offset", 74),
+    action("Skip intro / break", "key_skip_cutscene", 57),
+    action("Disable mouse buttons", "key_disable_mouse_buttons", 68),
+    action("Increase volume", "key_increase_volume", 0),
+    action("Decrease volume", "key_decrease_volume", 0),
+    action("Toggle HUD", "key_toggle_hud", 0),
+    action("Boss key", "key_boss", 110),
+    action("Toggle mod select", "key_toggle_modselect", 59),
+    action("Random beatmap", "key_random_beatmap", 60),
+    action("Quick save checkpoint", "key_quick_save", 64),
+    action("Quick load checkpoint", "key_quick_load", 65),
 ];
 
 pub const LEFT_CLICK: usize = 0;
@@ -40,6 +50,16 @@ pub const GAME_PAUSE: usize = 5;
 pub const QUICK_RETRY: usize = 6;
 pub const INCREASE_OFFSET: usize = 7;
 pub const DECREASE_OFFSET: usize = 8;
+pub const SKIP_CUTSCENE: usize = 9;
+pub const DISABLE_MOUSE_BUTTONS: usize = 10;
+pub const VOLUME_UP: usize = 11;
+pub const VOLUME_DOWN: usize = 12;
+pub const TOGGLE_HUD: usize = 13;
+pub const BOSS_KEY: usize = 14;
+pub const TOGGLE_MODSELECT: usize = 15;
+pub const RANDOM_BEATMAP: usize = 16;
+pub const QUICK_SAVE: usize = 17;
+pub const QUICK_LOAD: usize = 18;
 
 pub type Binds = [u32; COUNT];
 
@@ -86,6 +106,7 @@ A S D F G H J K L ; ' ` LShift \\ Z X C V B N M , . / RShift";
         105 => write!(out, "Left"),
         106 => write!(out, "Right"),
         108 => write!(out, "Down"),
+        110 => write!(out, "Insert"),
         0x110 => write!(out, "Left button"),
         0x111 => write!(out, "Right button"),
         0x112 => write!(out, "Middle button"),

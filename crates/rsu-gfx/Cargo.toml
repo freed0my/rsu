@@ -7,5 +7,8 @@ license.workspace = true
 [dependencies]
 ash = "0.38"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi"] }
+
 [build-dependencies]
 naga = { version = "27", features = ["wgsl-in", "spv-out"] }

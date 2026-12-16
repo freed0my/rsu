@@ -355,6 +355,28 @@ fn to_us(ms: f64) -> Time {
     (ms * 1000.0).round() as Time
 }
 
+/// Deterministic SplitMix64 PRNG for the Random mod.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_add(0x9E37_79B9_7F4A_7C15))
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform float in `[0.0, 1.0)`.
+    fn next_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
+    }
+}
+
 /// The timing in force at one moment.
 #[derive(Clone, Copy)]
 struct Timing {
@@ -481,13 +503,14 @@ impl Beatmap {
     pub fn to_chart_with_practice_at_rate(&self, game_mods: u32, practice: PracticeDifficulty, rate: f64) -> Chart {
         let rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
         let difficulty = practice.apply(self.difficulty, game_mods);
-        let flip = rsu_core::mods::flips(game_mods) ^ practice.flip_up_down;
-        let flip_x = |x: f64| if practice.flip_left_right { 512.0 - x } else { x };
+        let rules = practice.rules();
+        let flip = rsu_core::mods::flips(game_mods) ^ rules.flip_up_down;
+        let flip_x = |x: f64| if rules.flip_left_right { 512.0 - x } else { x };
         let flip_y = |y: f64| if flip { 384.0 - y } else { y };
         // McOsu reads combo flags in file order before omitting spinners. Its
         // spinner flags reset the number and add skips, but don't advance it.
         let mut practice_combos = Vec::new();
-        if practice.no_spinners {
+        if rules.no_spinners {
             let (mut number, mut colour, mut seen) = (1u16, 0u16, false);
             for o in &self.objects {
                 let spinner = matches!(o.kind, RawKind::Spinner { .. });
@@ -503,18 +526,36 @@ impl Beatmap {
                 }
             }
         }
-        let mut indices: Vec<usize> = (0..self.objects.len()).filter(|&i| !practice.no_spinners || !matches!(self.objects[i].kind, RawKind::Spinner { .. })).collect();
+        let mut indices: Vec<usize> = (0..self.objects.len())
+            .filter(|&i| !rules.no_spinners || !matches!(self.objects[i].kind, RawKind::Spinner { .. }))
+            .collect();
         indices.sort_by(|&a, &b| self.objects[a].time_ms.total_cmp(&self.objects[b].time_ms)); // stable sort
         let raw: Vec<&RawObject> = indices.iter().map(|&i| &self.objects[i]).collect();
         let times: Vec<f64> = raw.iter().map(|o| o.time_ms).collect();
         let timing = self.timing_at(&times);
 
-        let geometry: Vec<Option<SliderGeometry>> = raw
+        let mut geometry: Vec<Option<SliderGeometry>> = raw
             .iter()
             .zip(&timing)
             .map(|(o, &t)| {
                 matches!(o.kind, RawKind::Slider { .. }).then(|| {
                     let mut g = self.slider_geometry(o, t);
+                    if rules.reverse_sliders {
+                        let start = to_us(o.time_ms);
+                        g.path.reverse();
+                        for (nt, kind) in &mut g.nested {
+                            if *kind == NestedKind::Tick {
+                                let rel = (*nt - start).max(0);
+                                let span = (rel / g.span_us).min(g.spans as Time - 1);
+                                let span_start = start + span * g.span_us;
+                                let into = (*nt - span_start).clamp(0, g.span_us);
+                                *nt = span_start + (g.span_us - into);
+                            }
+                        }
+                    }
+                    if rules.strict_tracking && rules.strict_tracking_remove_slider_ticks {
+                        g.nested.retain(|&(_, kind)| kind != NestedKind::Tick);
+                    }
                     for p in &mut g.path {
                         p[0] = flip_x(p[0]);
                         p[1] = flip_y(p[1]);
@@ -524,12 +565,119 @@ impl Beatmap {
             })
             .collect();
 
+        let mut positions: Vec<curve::P> = raw
+            .iter()
+            .zip(&geometry)
+            .map(|(o, g)| match (&o.kind, g) {
+                (RawKind::Slider { .. }, Some(g)) => {
+                    g.path.first().copied().unwrap_or([flip_x(o.x as f64), flip_y(o.y as f64)])
+                }
+                (RawKind::Spinner { .. }, _) => [256.0, 192.0],
+                _ => [flip_x(o.x as f64), flip_y(o.y as f64)],
+            })
+            .collect();
+
+        // Deterministic Random mod: shift each object (and slider path together)
+        // within the 512x384 playfield bounds before rotation/stretch and stacking.
+        if rules.random {
+            let mut rng = SplitMix64::new(
+                rules.random_seed ^ (raw.len() as u64).wrapping_mul(0x517C_C1B7_2722_0A95),
+            );
+            for (n, o) in raw.iter().enumerate() {
+                if matches!(o.kind, RawKind::Spinner { .. }) {
+                    continue;
+                }
+                let (min_x, max_x, min_y, max_y) = if let Some(g) = &geometry[n] {
+                    let (mut lx, mut hx, mut ly, mut hy) =
+                        (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+                    for p in &g.path {
+                        lx = lx.min(p[0]);
+                        hx = hx.max(p[0]);
+                        ly = ly.min(p[1]);
+                        hy = hy.max(p[1]);
+                    }
+                    if lx.is_finite() {
+                        (lx, hx, ly, hy)
+                    } else {
+                        (positions[n][0], positions[n][0], positions[n][1], positions[n][1])
+                    }
+                } else {
+                    (positions[n][0], positions[n][0], positions[n][1], positions[n][1])
+                };
+                let margin_x = if max_x - min_x <= 512.0 - 32.0 { 16.0 } else { 0.0 };
+                let margin_y = if max_y - min_y <= 384.0 - 32.0 { 16.0 } else { 0.0 };
+                let rx = rng.next_f64();
+                let ry = rng.next_f64();
+                let dx_min = margin_x - min_x;
+                let dx_max = (512.0 - margin_x) - max_x;
+                let dy_min = margin_y - min_y;
+                let dy_max = (384.0 - margin_y) - max_y;
+                let dx = if dx_min <= dx_max {
+                    dx_min + rx * (dx_max - dx_min)
+                } else {
+                    256.0 - 0.5 * (min_x + max_x)
+                };
+                let dy = if dy_min <= dy_max {
+                    dy_min + ry * (dy_max - dy_min)
+                } else {
+                    192.0 - 0.5 * (min_y + max_y)
+                };
+                positions[n][0] += dx;
+                positions[n][1] += dy;
+                if let Some(g) = &mut geometry[n] {
+                    for p in &mut g.path {
+                        p[0] += dx;
+                        p[1] += dy;
+                    }
+                }
+            }
+        }
+
+        // Playfield rotation and stretch around playfield centre (256, 192), before stacking.
+        let rotate = rules.playfield_rotation.is_finite() && rules.playfield_rotation.abs() > 1e-4;
+        let (sin_r, cos_r) =
+            if rotate { libm::sincos((rules.playfield_rotation as f64).to_radians()) } else { (0.0, 1.0) };
+        let stretch_x =
+            if rules.playfield_stretch_x.is_finite() { (rules.playfield_stretch_x as f64).clamp(0.25, 2.0) } else { 1.0 };
+        let stretch_y =
+            if rules.playfield_stretch_y.is_finite() { (rules.playfield_stretch_y as f64).clamp(0.25, 2.0) } else { 1.0 };
+        let stretch = (stretch_x - 1.0).abs() > 1e-6 || (stretch_y - 1.0).abs() > 1e-6;
+        if rotate || stretch {
+            let transform = |p: curve::P| -> curve::P {
+                let mut dx = p[0] - 256.0;
+                let mut dy = p[1] - 192.0;
+                if rotate {
+                    let rx = dx * cos_r - dy * sin_r;
+                    let ry = dx * sin_r + dy * cos_r;
+                    dx = rx;
+                    dy = ry;
+                }
+                if stretch {
+                    dx *= stretch_x;
+                    dy *= stretch_y;
+                }
+                [256.0 + dx, 192.0 + dy]
+            };
+            for (n, o) in raw.iter().enumerate() {
+                if matches!(o.kind, RawKind::Spinner { .. }) {
+                    continue;
+                }
+                positions[n] = transform(positions[n]);
+                if let Some(g) = &mut geometry[n] {
+                    for p in &mut g.path {
+                        *p = transform(*p);
+                    }
+                }
+            }
+        }
+
         // Stacking moves objects, so it comes before positions are final.
         let items: Vec<stacking::Item> = raw
             .iter()
             .zip(&geometry)
-            .map(|(o, g)| {
-                let pos = [flip_x(o.x as f64), flip_y(o.y as f64)];
+            .enumerate()
+            .map(|(n, (o, g))| {
+                let pos = positions[n];
                 match (&o.kind, g) {
                     (RawKind::Slider { .. }, Some(g)) => stacking::Item {
                         kind: stacking::Kind::Slider,
@@ -557,9 +705,9 @@ impl Beatmap {
             })
             .collect();
         let ar_scale = if practice.ar_lock { rate } else { 1.0 };
-        let preempt_ms = difficulty_range(difficulty.ar, 1800.0, 1200.0, 450.0) as f64 * ar_scale;
+        let preempt_ms = (difficulty_range(difficulty.ar, 1800.0, 1200.0, 450.0) as f64).max(1.0) * ar_scale;
         let heights = stacking::stack_heights(&items, preempt_ms, self.stack_leniency as f64, self.format_version);
-        let stack_step = -6.4 * object_scale(difficulty.cs) as f64;
+        let stack_step = -6.4 * object_scale(difficulty.cs).max(0.0) as f64;
 
         let mut builder = ChartBuilder::new(difficulty);
         builder.score_difficulty(self.difficulty).breaks(&self.breaks);
@@ -567,7 +715,12 @@ impl Beatmap {
         let mut force_new_combo = true; // the first object, and any object after a spinner
         for (n, o) in raw.iter().enumerate() {
             let shift = heights[n] as f64 * stack_step;
-            let fx = |p: curve::P| (to_fx((p[0] + if practice.flip_left_right { -shift } else { shift }) as f32), to_fx((p[1] + if practice.flip_up_down { -shift } else { shift }) as f32));
+            let fx = |p: curve::P| {
+                (
+                    to_fx((p[0] + if rules.flip_left_right { -shift } else { shift }) as f32),
+                    to_fx((p[1] + if rules.flip_up_down { -shift } else { shift }) as f32),
+                )
+            };
             let t = to_us(o.time_ms);
             let is_spinner = matches!(o.kind, RawKind::Spinner { .. });
             if o.new_combo || force_new_combo {
@@ -585,11 +738,11 @@ impl Beatmap {
                 }
                 (RawKind::Spinner { end_ms }, _) => builder.spinner(t, to_us(*end_ms)),
                 _ => {
-                    let (x, y) = fx([flip_x(o.x as f64), flip_y(o.y as f64)]);
+                    let (x, y) = fx(positions[n]);
                     builder.circle(t, x, y)
                 }
             };
-            (object.combo_number, object.combo_index) = if practice.no_spinners {
+            (object.combo_number, object.combo_index) = if rules.no_spinners {
                 practice_combos[indices[n]]
             } else {
                 (number, colour)
@@ -609,18 +762,27 @@ impl Beatmap {
             chart.window_100 = scale(chart.window_100);
             chart.window_50 = scale(chart.window_50);
         }
+        chart.preempt = chart.preempt.max(1);
+        chart.fade_in = chart.fade_in.max(1);
+        chart.window_300 = chart.window_300.max(0);
+        chart.window_100 = chart.window_100.max(0);
+        chart.window_50 = chart.window_50.max(0);
+        chart.radius = chart.radius.max(1);
+        chart.follow_radius = chart.follow_radius.max(1);
         chart
     }
 }
 
-/// Optional absolute difficulty overrides for an unranked practice run.
-/// `Some(0.0)` is an override; only `None` leaves the value to the mods.
+/// Optional absolute difficulty overrides and McOsu experimental mods for an
+/// unranked practice run. `Some(0.0)` is an override; only `None` leaves the
+/// value to the mods.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PracticeDifficulty {
     pub cs: Option<f32>,
     pub ar: Option<f32>,
     pub od: Option<f32>,
     pub hp: Option<f32>,
+    pub pitch: Option<f32>,
     pub ar_lock: bool,
     pub od_lock: bool,
     pub flip_left_right: bool,
@@ -628,28 +790,52 @@ pub struct PracticeDifficulty {
     pub fading_cursor: bool,
     pub no_spinners: bool,
     pub no_50s: bool,
+    pub exp: rsu_core::ExperimentalRules,
 }
 
 impl PracticeDifficulty {
     /// The largest tenth that still gives a positive circle radius.
+    pub const CS_MIN: f32 = -5.0;
     pub const CS_MAX: f32 = 12.1;
+    pub const AR_MIN: f32 = -10.0;
+    pub const AR_MAX: f32 = 12.5;
+    pub const OD_MAX: f32 = 11.0;
     pub const HP_MAX: f32 = 12.5;
 
+    /// Unified view of experimental rules, merging legacy top-level booleans
+    /// with `self.exp` so existing callers and new callers stay in sync.
+    pub fn rules(self) -> rsu_core::ExperimentalRules {
+        let mut r = self.exp;
+        r.flip_left_right |= self.flip_left_right;
+        r.flip_up_down |= self.flip_up_down;
+        r.fading_cursor |= self.fading_cursor;
+        r.no_spinners |= self.no_spinners;
+        r.no_50s |= self.no_50s;
+        r
+    }
+
     pub fn is_active(self) -> bool {
-        self.cs.is_some() || self.ar.is_some() || self.od.is_some() || self.hp.is_some() || self.ar_lock || self.od_lock || self.flip_left_right || self.flip_up_down || self.fading_cursor || self.no_spinners || self.no_50s
+        self.cs.is_some()
+            || self.ar.is_some()
+            || self.od.is_some()
+            || self.hp.is_some()
+            || self.pitch.is_some()
+            || self.ar_lock
+            || self.od_lock
+            || self.rules().is_active()
     }
 
     /// Apply HR/EZ first, then replace only the overridden values.
     pub fn apply(self, base: Difficulty, game_mods: u32) -> Difficulty {
         let Difficulty { cs, ar, od, hp } = rsu_core::mods::difficulty(base, game_mods);
-        let value = |override_value: Option<f32>, fallback, max| {
-            override_value.filter(|v| v.is_finite()).map_or(fallback, |v| v.clamp(0.0, max))
+        let value = |override_value: Option<f32>, fallback, min, max| {
+            override_value.filter(|v| v.is_finite()).map_or(fallback, |v| v.clamp(min, max))
         };
         Difficulty {
-            cs: value(self.cs, cs, Self::CS_MAX),
-            ar: value(self.ar, ar, 10.0),
-            od: value(self.od, od, 10.0),
-            hp: value(self.hp, hp, Self::HP_MAX),
+            cs: value(self.cs, cs, Self::CS_MIN, Self::CS_MAX),
+            ar: value(self.ar, ar, Self::AR_MIN, Self::AR_MAX),
+            od: value(self.od, od, 0.0, Self::OD_MAX),
+            hp: value(self.hp, hp, 0.0, Self::HP_MAX),
         }
     }
 }

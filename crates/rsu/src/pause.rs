@@ -20,18 +20,32 @@ pub struct PauseMenu {
     /// The play ended because the health ran out: no way to continue it.
     failed: bool,
     selected: Option<usize>,
+    mods_clicked: bool,
     dim: f32,
     since_ns: u64,
 }
 
 impl PauseMenu {
     pub fn new(now_ns: u64) -> PauseMenu {
-        PauseMenu { failed: false, selected: None, dim: 0.0, since_ns: now_ns }
+        PauseMenu { failed: false, selected: None, mods_clicked: false, dim: 0.0, since_ns: now_ns }
     }
 
     /// The menu after a fail: retry or leave.
     pub fn failed(now_ns: u64) -> PauseMenu {
         PauseMenu { failed: true, selected: Some(1), ..PauseMenu::new(now_ns) }
+    }
+
+    /// True when the player clicked the Mods button (or pressed F1) on the
+    /// latest `update` call while paused (not failed).
+    #[allow(dead_code)]
+    pub fn mods_clicked(&self) -> bool {
+        self.mods_clicked
+    }
+
+    /// Consume and reset the `mods_clicked` flag.
+    #[allow(dead_code)]
+    pub fn take_mods_clicked(&mut self) -> bool {
+        std::mem::take(&mut self.mods_clicked)
     }
 
     fn buttons(&self, m: &Metrics, skin: &Skin) -> [Rect; 3] {
@@ -52,8 +66,23 @@ impl PauseMenu {
         })
     }
 
+    /// The "Mods" button below "Back to menu", available only when not failed.
+    pub fn mods_button(&self, m: &Metrics, skin: &Skin) -> Option<Rect> {
+        if self.failed {
+            return None;
+        }
+        let buttons = self.buttons(m, skin);
+        let below = buttons[2].y + buttons[2].h;
+        let room = (m.h - below).max(0.0);
+        let h = (buttons[2].h * 0.72).min(room * 0.75).max(1.0);
+        let w = buttons[2].w * 0.8;
+        let y = below + (room - h) * 0.5;
+        Some(Rect::new(m.w * 0.5 - w * 0.5, y, w, h))
+    }
+
     pub fn update(&mut self, input: &Input, m: &Metrics, skin: &Skin) -> PauseAction {
         ui::approach(&mut self.dim, 1.0, input.dt, 0.25);
+        self.mods_clicked = false;
         let buttons = self.buttons(m, skin);
         let mut action = PauseAction::None;
         for (i, r) in buttons.into_iter().enumerate() {
@@ -68,9 +97,15 @@ impl PauseMenu {
                 }
             }
         }
+        if let Some(mods_rect) = self.mods_button(m, skin) {
+            if input.clicked(mods_rect) {
+                self.mods_clicked = true;
+            }
+        }
         for &code in input.keys {
             match code {
                 ui::KEY_ESC => action = if self.failed { PauseAction::Quit } else { PauseAction::Continue },
+                ui::KEY_F1 if !self.failed => self.mods_clicked = true,
                 ui::KEY_UP if self.failed => self.selected = Some(if self.selected == Some(2) { 1 } else { 2 }),
                 ui::KEY_DOWN | ui::KEY_TAB if self.failed => self.selected = Some(if self.selected == Some(1) { 2 } else { 1 }),
                 ui::KEY_UP => self.selected = Some(self.selected.map_or(2, |s| (s + 2) % 3)),
@@ -125,6 +160,22 @@ impl PauseMenu {
                 }
             }
         }
+        if let Some(r) = self.mods_button(m, skin) {
+            let hot = input.over(r);
+            let px = ui::em_for(r.h * 0.32);
+            batch.rrect(r.x, r.y, r.w, r.h, m.px(4.0), ui::rgb([65, 115, 175], a * if hot { 1.0 } else { 0.82 }));
+            batch.frame(
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                m.px(4.0),
+                (r.h * 0.04).max(1.0),
+                [255, 255, 255, (a * if hot { 255.0 } else { 110.0 }) as u8],
+            );
+            let (cx, cy) = r.centre();
+            ui::centred(batch, cx, cy, px, ui::alpha(ui::WHITE, a), "Mods");
+        }
         // Arrows on both sides of the selected button, swinging in and out.
         if let Some(r) = self.selected.map(|s| buttons[s]) {
             let t = ((input.now_ns.saturating_sub(self.since_ns)) as f32 / 1e9 * 3.2) % 2.0;
@@ -166,5 +217,28 @@ mod tests {
         assert!(buttons[0].y < buttons[1].y && buttons[1].y < buttons[2].y);
         let (cx, cy) = buttons[1].centre();
         assert_eq!(p.update(&input(cx, cy, true, &[]), &m, &skin), PauseAction::Retry);
+    }
+
+    #[test]
+    fn mods_button_shown_and_clickable_only_when_not_failed() {
+        for (w, h) in [(800.0, 600.0), (1920.0, 1080.0)] {
+            let (m, skin) = (Metrics::new(w, h), Skin::default());
+            let mut p = PauseMenu::new(0);
+            let buttons = p.buttons(&m, &skin);
+            let mods_rect = p.mods_button(&m, &skin).expect("Mods button should exist when paused");
+            assert!(mods_rect.y >= buttons[2].y + buttons[2].h && mods_rect.y + mods_rect.h <= h);
+            let (cx, cy) = mods_rect.centre();
+            assert_eq!(p.update(&input(cx, cy, true, &[]), &m, &skin), PauseAction::None);
+            assert!(p.mods_clicked());
+            assert!(p.take_mods_clicked());
+            assert!(!p.mods_clicked());
+            assert_eq!(p.update(&input(-1.0, -1.0, false, &[ui::KEY_F1]), &m, &skin), PauseAction::None);
+            assert!(p.mods_clicked());
+
+            let mut failed = PauseMenu::failed(0);
+            assert!(failed.mods_button(&m, &skin).is_none());
+            assert_eq!(failed.update(&input(-1.0, -1.0, false, &[ui::KEY_F1]), &m, &skin), PauseAction::None);
+            assert!(!failed.mods_clicked());
+        }
     }
 }

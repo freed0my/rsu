@@ -50,6 +50,8 @@ pub struct MainMenu {
     music_hovers: [f32; 3],
     /// Where the bar is being dragged to, while it is.
     seeking: Option<f32>,
+    /// Whether the menu background image should be drawn.
+    pub draw_background: bool,
 }
 
 /// Where the parts of the music player are.
@@ -99,7 +101,13 @@ impl MainMenu {
             hovers: [0.0; 3],
             music_hovers: [0.0; 3],
             seeking: None,
+            draw_background: true,
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn apply_settings(&mut self, s: &crate::config::McOsuSettings) {
+        self.draw_background = s.draw_menu_background;
     }
 
     fn square(&self, m: &Metrics) -> Rect {
@@ -367,5 +375,15 @@ mod tests {
         assert_eq!(key(&mut menu, KEY_C), MenuAction::PlayPause);
         assert_eq!(key(&mut menu, ui::KEY_RIGHT), MenuAction::NextSong);
         assert_eq!(key(&mut menu, ui::KEY_LEFT), MenuAction::PreviousSong);
+    }
+
+    #[test]
+    fn draw_background_defaults_true_and_follows_settings() {
+        let mut menu = MainMenu::new();
+        assert!(menu.draw_background);
+        let mut s = crate::config::McOsuSettings::default();
+        s.draw_menu_background = false;
+        menu.apply_settings(&s);
+        assert!(!menu.draw_background);
     }
 }

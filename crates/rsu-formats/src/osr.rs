@@ -397,7 +397,7 @@ mod tests {
         assert_eq!(r.frames[2].x, 100.5);
         assert_eq!(mod_names(h.mods), "HDDT");
         assert_eq!(foreign_mods(h.mods), 0);
-        assert_eq!(foreign_mods(1024 | 16 | 8 | 64), 1024);
+        assert_eq!(foreign_mods((1 << 20) | 16 | 8 | 64), 1 << 20);
     }
 
     #[test]

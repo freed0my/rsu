@@ -144,6 +144,8 @@ const SCORE_SPIN_BONUS: u64 = 1000;
 
 /// Spinning faster than this does not count for more.
 const MAX_SPIN_RPM: u128 = 477;
+/// Autopilot spin speed in RPM (matches `auto::SPIN_RPM`).
+const AP_SPIN_RPM: u128 = 450;
 /// One full turn in the binary angle unit used for spinners.
 const TURN: u64 = 1 << 32;
 
@@ -178,9 +180,13 @@ struct ObjState {
     slot: u8,
     /// Sliders: what became of the head.
     head: u8,
+    /// Sliders (ScoreV2): accuracy result of the head (OPEN or MISS..=HIT300).
+    head_result: u8,
     /// Sliders: whether the player is currently following the ball.
     tracking: bool,
-    /// Spinners: whether `last_angle` is a valid starting point.
+    /// Sliders (Strict Tracking): once lost while tracking, cannot re-catch.
+    broken: bool,
+    /// Spinners: whether `last_angle` (or `last_t` in AP) is a valid starting point.
     has_angle: bool,
     /// Relax: whether the automatic click at the object's time was tried.
     tried: bool,
@@ -194,25 +200,62 @@ struct ObjState {
     rotation: u64,
 }
 
+fn compute_v2_max_combo_score(chart: &Chart) -> u64 {
+    let mut combo = 0u64;
+    let mut total = 0u64;
+    for o in &chart.objects {
+        match o.kind {
+            ObjectKind::Circle | ObjectKind::Spinner => {
+                total += 300 * (combo + 1);
+                combo += 1;
+            }
+            ObjectKind::Slider => {
+                let s = chart.slider(o);
+                total += SCORE_SLIDER_HEAD * (combo + 1);
+                combo += 1;
+                for n in chart.slider_nested(s) {
+                    let pts = match n.kind {
+                        NestedKind::Tick => SCORE_SLIDER_TICK,
+                        NestedKind::Repeat => SCORE_SLIDER_REPEAT,
+                        NestedKind::Tail => SCORE_SLIDER_TAIL,
+                    };
+                    total += pts * (combo + 1);
+                    combo += 1;
+                }
+                total += 300 * (combo + 1);
+            }
+        }
+    }
+    total
+}
+
 pub struct Game {
     chart: Arc<Chart>,
     mods: u32,
     live_spun_out: bool,
-    live_no_50s: bool,
+    experimental: crate::ExperimentalRules,
     time: Time,
     cursor: (Fx, Fx),
     buttons: u8,
+    /// Full alternate: logical button group of the last hitobject click (0 = none).
+    last_key_group: u8,
     state: Vec<ObjState>,
     /// Lowest index that is still open; everything before it is settled.
     first_open: usize,
     score: u64,
+    /// ScoreV2 accumulators.
+    v2_combo_score: u64,
+    v2_max_combo_score: u64,
+    v2_loop_max_combo_score: u64,
+    v2_total_objects: u64,
+    v2_bonus_score: u64,
     combo: u32,
     max_combo: u32,
     counts: [u32; 4], // miss, 50, 100, 300
     /// Health in [`crate::hp::FULL`] units, as of `hp_time`.
     hp: i64,
     hp_time: Time,
-    /// When the health ran out, for a play that can fail.
+    /// When the health ran out (or SD/PF triggered), for a play that can fail.
     failed: Option<Time>,
 }
 
@@ -222,13 +265,19 @@ impl Clone for Game {
             chart: self.chart.clone(),
             mods: self.mods,
             live_spun_out: self.live_spun_out,
-            live_no_50s: self.live_no_50s,
+            experimental: self.experimental,
             time: self.time,
             cursor: self.cursor,
             buttons: self.buttons,
+            last_key_group: self.last_key_group,
             state: self.state.clone(),
             first_open: self.first_open,
             score: self.score,
+            v2_combo_score: self.v2_combo_score,
+            v2_max_combo_score: self.v2_max_combo_score,
+            v2_loop_max_combo_score: self.v2_loop_max_combo_score,
+            v2_total_objects: self.v2_total_objects,
+            v2_bonus_score: self.v2_bonus_score,
             combo: self.combo,
             max_combo: self.max_combo,
             counts: self.counts,
@@ -245,12 +294,18 @@ impl Clone for Game {
         self.state.clone_from(&src.state);
         self.mods = src.mods;
         self.live_spun_out = src.live_spun_out;
-        self.live_no_50s = src.live_no_50s;
+        self.experimental = src.experimental;
         self.time = src.time;
         self.cursor = src.cursor;
         self.buttons = src.buttons;
+        self.last_key_group = src.last_key_group;
         self.first_open = src.first_open;
         self.score = src.score;
+        self.v2_combo_score = src.v2_combo_score;
+        self.v2_max_combo_score = src.v2_max_combo_score;
+        self.v2_loop_max_combo_score = src.v2_loop_max_combo_score;
+        self.v2_total_objects = src.v2_total_objects;
+        self.v2_bonus_score = src.v2_bonus_score;
         self.combo = src.combo;
         self.max_combo = src.max_combo;
         self.counts = src.counts;
@@ -269,17 +324,29 @@ impl Game {
     /// rules (everything is in map time); they change the score multiplier.
     pub fn with_mods(chart: Arc<Chart>, mods: u32) -> Game {
         let state = vec![ObjState::default(); chart.objects.len()];
+        let v2_loop_max_combo_score = if mods & crate::mods::SCORE_V2 != 0 {
+            compute_v2_max_combo_score(&chart)
+        } else {
+            0
+        };
+        let v2_total_objects = chart.objects.len() as u64;
         Game {
             chart,
             mods,
             live_spun_out: false,
-            live_no_50s: false,
+            experimental: crate::ExperimentalRules::default(),
             time: Time::MIN,
             cursor: (0, 0),
             buttons: 0,
+            last_key_group: 0,
             state,
             first_open: 0,
             score: 0,
+            v2_combo_score: 0,
+            v2_max_combo_score: v2_loop_max_combo_score,
+            v2_loop_max_combo_score,
+            v2_total_objects,
+            v2_bonus_score: 0,
             combo: 0,
             max_combo: 0,
             counts: [0; 4],
@@ -294,7 +361,204 @@ impl Game {
         self.live_spun_out = true;
     }
 
-    pub fn enable_live_no_50s(&mut self) { self.live_no_50s = true; }
+    pub fn enable_live_no_50s(&mut self) {
+        self.experimental.no_50s = true;
+    }
+
+    pub fn set_experimental(&mut self, rules: crate::ExperimentalRules) {
+        self.experimental = rules;
+    }
+
+    pub fn experimental(&self) -> crate::ExperimentalRules {
+        self.experimental
+    }
+
+    #[inline]
+    fn is_spun_out(&self) -> bool {
+        self.live_spun_out || self.mods & crate::mods::SPUN_OUT != 0
+    }
+
+    #[inline]
+    fn is_score_v2(&self) -> bool {
+        self.mods & crate::mods::SCORE_V2 != 0
+    }
+
+    #[inline]
+    fn effective_mod_ppm(&self) -> u64 {
+        let m = crate::mods::score_ppm(self.mods);
+        if self.live_spun_out && self.mods & crate::mods::SPUN_OUT == 0 {
+            m * 90 / 100
+        } else {
+            m
+        }
+    }
+
+    fn update_v2_score(&mut self) {
+        let combo_part = if self.v2_max_combo_score > 0 {
+            700_000u128 * self.v2_combo_score as u128 / self.v2_max_combo_score as u128
+        } else {
+            0
+        };
+        let acc_earned =
+            300 * self.counts[3] as u128 + 100 * self.counts[2] as u128 + 50 * self.counts[1] as u128;
+        let acc_part = if self.v2_total_objects > 0 {
+            300_000u128 * acc_earned / (300 * self.v2_total_objects as u128)
+        } else {
+            0
+        };
+        let base = combo_part + acc_part;
+        let mod_ppm = self.effective_mod_ppm() as u128;
+        self.score = (base * mod_ppm / 1_000_000) as u64 + self.v2_bonus_score;
+    }
+
+    #[inline]
+    fn window_300(&self, chart: &Chart) -> Time {
+        if self.experimental.half_window { chart.window_300 / 2 } else { chart.window_300 }
+    }
+
+    #[inline]
+    fn window_100(&self, chart: &Chart) -> Time {
+        if self.experimental.half_window { chart.window_100 / 2 } else { chart.window_100 }
+    }
+
+    #[inline]
+    fn window_50(&self, chart: &Chart) -> Time {
+        if self.experimental.half_window { chart.window_50 / 2 } else { chart.window_50 }
+    }
+
+    #[inline]
+    fn max_hit_window(&self, chart: &Chart) -> Time {
+        if self.experimental.no_50s && self.experimental.no_100s {
+            self.window_300(chart)
+        } else if self.experimental.no_50s {
+            self.window_100(chart)
+        } else {
+            self.window_50(chart)
+        }
+    }
+
+    #[inline]
+    fn follow_radius(&self, chart: &Chart) -> Fx {
+        if self.experimental.jigsaw1 || self.experimental.jigsaw2 {
+            let factor = self.experimental.jigsaw_followcircle_radius_factor.clamp(0.1, 2.4);
+            (chart.radius as f64 * factor as f64).round() as Fx
+        } else {
+            chart.follow_radius
+        }
+    }
+
+    fn apply_experimental_result(&self, mut result: HitResult) -> HitResult {
+        if self.experimental.half_window
+            && !self.experimental.half_window_allow_300s
+            && result == HitResult::Hit300
+        {
+            result = HitResult::Hit100;
+        }
+        if self.experimental.ming3012 && result == HitResult::Hit300 {
+            result = HitResult::Miss;
+        }
+        if self.experimental.no_100s && result == HitResult::Hit100 {
+            result = HitResult::Miss;
+        }
+        if self.experimental.no_50s && result == HitResult::Hit50 {
+            result = HitResult::Miss;
+        }
+        result
+    }
+
+    fn trigger_fail(&mut self, t: Time) {
+        if self.failed.is_none() && self.mods & crate::mods::NO_FAIL == 0 {
+            self.failed = Some(t);
+            self.hp = 0;
+            self.hp_time = t;
+        }
+    }
+
+    fn on_slider_break(&mut self, t: Time) {
+        if self.mods & (crate::mods::SUDDEN_DEATH | crate::mods::PERFECT) != 0 {
+            self.trigger_fail(t);
+        }
+    }
+
+    /// Autopilot cursor position at map time `t`, if Autopilot mod is active.
+    pub fn autopilot_cursor(&self, t: Time) -> Option<(Fx, Fx)> {
+        if self.mods & crate::mods::AUTOPILOT == 0 || self.chart.objects.is_empty() {
+            return None;
+        }
+        // Track any currently active open slider or spinner first.
+        for i in self.first_open..self.chart.objects.len() {
+            let o = &self.chart.objects[i];
+            if o.t > t {
+                break;
+            }
+            if self.state[i].slot != OPEN || t > o.end {
+                continue;
+            }
+            match o.kind {
+                ObjectKind::Slider => return Some(self.chart.ball_at(o, t)),
+                ObjectKind::Spinner => return Some(crate::auto::spinner_cursor(o.t, t)),
+                ObjectKind::Circle => {}
+            }
+        }
+        if self.first_open >= self.chart.objects.len() {
+            let last = &self.chart.objects[self.chart.objects.len() - 1];
+            return Some(crate::auto::object_end_pos(&self.chart, last));
+        }
+        let next = &self.chart.objects[self.first_open];
+        let next_pos = crate::auto::object_start_pos(next);
+        if self.first_open == 0 || t >= next.t {
+            return Some(next_pos);
+        }
+        let prev = &self.chart.objects[self.first_open - 1];
+        let prev_pos = crate::auto::object_end_pos(&self.chart, prev);
+        let prev_end = prev.end;
+        let arrive = (next.t - self.max_hit_window(&self.chart)).max(prev_end);
+        if t <= prev_end {
+            Some(prev_pos)
+        } else if t >= arrive || arrive <= prev_end {
+            Some(next_pos)
+        } else {
+            let num = (t - prev_end) as i128;
+            let den = (arrive - prev_end) as i128;
+            Some((
+                prev_pos.0 + ((next_pos.0 - prev_pos.0) as i128 * num / den) as Fx,
+                prev_pos.1 + ((next_pos.1 - prev_pos.1) as i128 * num / den) as Fx,
+            ))
+        }
+    }
+
+    fn sync_autopilot_cursor(&mut self, t: Time) {
+        if let Some(pos) = self.autopilot_cursor(t) {
+            self.cursor = pos;
+        }
+    }
+
+    /// Endless mode: true when the current pass over the chart is finished and
+    /// ready to loop back to `t = 0`.
+    pub fn is_finished_for_endless(&self, t: Time) -> bool {
+        if !self.experimental.endless
+            || self.failed.is_some()
+            || !self.finished()
+            || self.chart.objects.is_empty()
+        {
+            return false;
+        }
+        let last_end = self.chart.objects.iter().map(|o| o.end.max(o.t)).max().unwrap_or(0);
+        t >= last_end
+    }
+
+    /// Endless mode: reset per-object states and clock so the chart can be
+    /// replayed from `t = 0` while preserving score, combo, counts and health.
+    pub fn reset_for_endless_loop(&mut self) {
+        self.state.fill(ObjState::default());
+        self.first_open = 0;
+        self.time = Time::MIN;
+        self.hp_time = Time::MIN;
+        if self.is_score_v2() {
+            self.v2_max_combo_score = self.v2_max_combo_score.saturating_add(self.v2_loop_max_combo_score);
+            self.v2_total_objects = self.v2_total_objects.saturating_add(self.chart.objects.len() as u64);
+        }
+    }
 
     pub fn chart(&self) -> &Arc<Chart> {
         &self.chart
@@ -329,11 +593,22 @@ impl Game {
         self.hp_units_at(t) as f32 / crate::hp::FULL as f32
     }
 
+    #[inline]
+    fn can_hp_fail(&self) -> bool {
+        self.mods & crate::mods::NO_FAIL == 0
+            && self.experimental.drain_kill
+            && self.experimental.drain_type != crate::hp::DRAIN_NONE
+    }
+
     fn hp_units_at(&self, t: Time) -> i64 {
         if self.failed.is_some() {
             return 0;
         }
-        let drained = (self.chart.drain_rate as i128 * self.chart.drain_time(self.hp_time, t.max(self.hp_time)) as i128)
+        let rate = crate::hp::effective_drain_rate(self.chart.drain_rate, self.experimental.drain_type);
+        if rate == 0 {
+            return self.hp;
+        }
+        let drained = (rate as i128 * self.chart.drain_time(self.hp_time, t.max(self.hp_time)) as i128)
             .min(i64::MAX as i128) as i64;
         (self.hp - drained).max(0)
     }
@@ -349,11 +624,16 @@ impl Game {
         if t <= self.hp_time || self.failed.is_some() {
             return;
         }
+        let rate = crate::hp::effective_drain_rate(self.chart.drain_rate, self.experimental.drain_type);
+        if rate == 0 {
+            self.hp_time = t;
+            return;
+        }
         let chart = &*self.chart;
-        let rate = chart.drain_rate as i128;
+        let rate = rate as i128;
         let drained = |to: Time| (rate * chart.drain_time(self.hp_time, to) as i128).min(i64::MAX as i128) as i64;
         if drained(t) >= self.hp {
-            if self.mods & crate::mods::NO_FAIL == 0 {
+            if self.can_hp_fail() {
                 // The first microsecond at which nothing is left.
                 let (mut lo, mut hi) = (self.hp_time, t);
                 while lo + 1 < hi {
@@ -375,12 +655,16 @@ impl Game {
 
     /// Change health at time `t`; going empty fails the play.
     fn hp_add(&mut self, t: Time, delta: i64) {
+        if self.experimental.drain_type == crate::hp::DRAIN_NONE {
+            self.hp_time = self.hp_time.max(t);
+            return;
+        }
         self.settle(t);
         if self.failed.is_some() {
             return;
         }
         self.hp = (self.hp + delta).clamp(0, crate::hp::FULL);
-        if self.hp == 0 && self.mods & crate::mods::NO_FAIL == 0 {
+        if self.hp == 0 && self.can_hp_fail() {
             self.failed = Some(t);
         }
     }
@@ -415,7 +699,19 @@ impl Game {
     /// Nothing changes; this is a forecast for sounds that are placed ahead
     /// of the judgement.
     pub fn would_track(&self, chart: &Chart, object: usize, ball: (Fx, Fx)) -> bool {
-        let reach = if self.state[object].tracking { chart.follow_radius } else { chart.radius } as i64;
+        if self.state[object].broken {
+            return false;
+        }
+        if self.mods & crate::mods::AUTOPILOT != 0 {
+            return self.held();
+        }
+        let follow = self.follow_radius(chart);
+        let start_reach = if self.experimental.jigsaw1 || self.experimental.jigsaw2 {
+            chart.radius.min(follow)
+        } else {
+            chart.radius
+        };
+        let reach = if self.state[object].tracking { follow } else { start_reach } as i64;
         let (dx, dy) = ((self.cursor.0 - ball.0) as i64, (self.cursor.1 - ball.1) as i64);
         self.held() && dx * dx + dy * dy <= reach * reach
     }
@@ -475,6 +771,7 @@ impl Game {
             return;
         }
         let chart = Arc::clone(&self.chart);
+        let spun_out = self.is_spun_out();
         loop {
             // The earliest time-driven point among objects that have
             // started. Objects are sorted by start time and nothing is due
@@ -495,13 +792,15 @@ impl Game {
             }
             let Some((due, i)) = next else { break };
             self.auto_spin_to(&chart, due, out);
-            if self.live_spun_out {
+            self.ap_spin_to(&chart, due, out);
+            if spun_out {
                 self.settle(due);
             }
-            if self.live_spun_out && (self.failed.is_some() || stop()) {
+            if spun_out && (self.failed.is_some() || stop()) {
                 self.time = self.failed.unwrap_or(due);
                 return;
             }
+            self.sync_autopilot_cursor(due);
             self.resolve(&chart, i, due, out);
             self.skip_settled();
             if stop() {
@@ -512,12 +811,14 @@ impl Game {
         // Clicks settle objects too, without passing through `resolve`.
         self.skip_settled();
         self.auto_spin_to(&chart, t, out);
-        if self.live_spun_out && (self.failed.is_some() || stop()) {
+        self.ap_spin_to(&chart, t, out);
+        if spun_out && (self.failed.is_some() || stop()) {
             self.time = self.failed.unwrap_or(t);
             return;
         }
         self.settle(t);
-        self.time = if self.live_spun_out { self.failed.unwrap_or(t) } else { t };
+        self.sync_autopilot_cursor(t);
+        self.time = if spun_out { self.failed.unwrap_or(t) } else { t };
     }
 
     fn skip_settled(&mut self) {
@@ -527,7 +828,7 @@ impl Game {
     }
 
     fn auto_spin_to(&mut self, chart: &Chart, t: Time, out: &mut impl FnMut(Event)) {
-        if !self.live_spun_out { return; }
+        if !self.is_spun_out() { return; }
         // Process turn crossings from all open spinners in timestamp order.
         // Advancing health to a later crossing first could kill the player
         // before an earlier crossing has had a chance to restore health.
@@ -548,10 +849,17 @@ impl Game {
             let bonus = turn * 2 >= o.extra as u64 + 5;
             // McOsu awards two health increments per full turn; its normal
             // and bonus increments are 1.7 and 2.0 on a 200-point bar.
-            self.hp_add(at, crate::hp::spinner_turn(bonus));
+            self.hp_add(at, crate::hp::spinner_turn_for(bonus, self.experimental.drain_type));
             if self.failed.is_some() { return; }
             self.state[i].rotation = turn * TURN;
-            self.score += SCORE_SPIN + if bonus { SCORE_SPIN_BONUS } else { 0 };
+            if self.is_score_v2() {
+                if bonus {
+                    self.v2_bonus_score += SCORE_SPIN_BONUS;
+                    self.update_v2_score();
+                }
+            } else {
+                self.score += SCORE_SPIN + if bonus { SCORE_SPIN_BONUS } else { 0 };
+            }
             out(Event::Spin { object: i as u32, t: at, bonus });
         }
         for i in self.first_open..chart.objects.len() {
@@ -560,6 +868,73 @@ impl Game {
             if o.kind != ObjectKind::Spinner || self.state[i].slot != OPEN { continue; }
             let elapsed = t.min(o.end).saturating_sub(o.t).max(0) as u128;
             self.state[i].rotation = (elapsed * MAX_SPIN_RPM * TURN as u128 / 60_000_000).min(u64::MAX as u128) as u64;
+        }
+    }
+
+    fn ap_spin_to(&mut self, chart: &Chart, t: Time, out: &mut impl FnMut(Event)) {
+        if self.mods & crate::mods::AUTOPILOT == 0 || self.is_spun_out() {
+            return;
+        }
+        if !self.held() {
+            for i in self.first_open..chart.objects.len() {
+                let o = &chart.objects[i];
+                if o.t > t { break; }
+                if o.kind == ObjectKind::Spinner && self.state[i].slot == OPEN {
+                    self.state[i].has_angle = false;
+                }
+            }
+            return;
+        }
+        for i in self.first_open..chart.objects.len() {
+            let o = &chart.objects[i];
+            if o.t > t { break; }
+            if o.kind == ObjectKind::Spinner && self.state[i].slot == OPEN && !self.state[i].has_angle {
+                self.state[i].has_angle = true;
+                self.state[i].last_t = self.time.max(o.t);
+            }
+        }
+        loop {
+            let mut next: Option<(Time, usize, u64)> = None;
+            for i in self.first_open..chart.objects.len() {
+                let o = &chart.objects[i];
+                if o.t > t { break; }
+                if o.kind != ObjectKind::Spinner || self.state[i].slot != OPEN { continue; }
+                let end_t = t.min(o.end);
+                if self.state[i].last_t >= end_t { continue; }
+                let turn = self.state[i].rotation / TURN + 1;
+                let rem = turn * TURN - self.state[i].rotation;
+                let dt_to_turn = (rem as u128 * 60_000_000).div_ceil(AP_SPIN_RPM * TURN as u128) as i64;
+                let at = self.state[i].last_t.saturating_add(dt_to_turn);
+                if at <= end_t && next.is_none_or(|(best, _, _)| at < best) {
+                    next = Some((at, i, turn));
+                }
+            }
+            let Some((at, i, turn)) = next else { break };
+            let o = &chart.objects[i];
+            let bonus = turn * 2 >= o.extra as u64 + 5;
+            self.state[i].rotation = turn * TURN;
+            self.state[i].last_t = at;
+            if self.is_score_v2() {
+                if bonus {
+                    self.v2_bonus_score += SCORE_SPIN_BONUS;
+                    self.update_v2_score();
+                }
+            } else {
+                self.score += SCORE_SPIN + if bonus { SCORE_SPIN_BONUS } else { 0 };
+            }
+            out(Event::Spin { object: i as u32, t: at, bonus });
+        }
+        for i in self.first_open..chart.objects.len() {
+            let o = &chart.objects[i];
+            if o.t > t { break; }
+            if o.kind != ObjectKind::Spinner || self.state[i].slot != OPEN { continue; }
+            let end_t = t.min(o.end);
+            if end_t > self.state[i].last_t {
+                let dt = (end_t - self.state[i].last_t) as u128;
+                let add = (dt * AP_SPIN_RPM * TURN as u128 / 60_000_000).min(u64::MAX as u128) as u64;
+                self.state[i].rotation = self.state[i].rotation.saturating_add(add);
+                self.state[i].last_t = end_t;
+            }
         }
     }
 
@@ -575,13 +950,13 @@ impl Game {
             }
         }
         match o.kind {
-            ObjectKind::Circle => o.t + if self.live_no_50s { chart.window_100 } else { chart.window_50 },
+            ObjectKind::Circle => o.t + self.max_hit_window(chart),
             ObjectKind::Spinner => o.end,
             ObjectKind::Slider => {
                 let (st, s) = (&self.state[i], chart.slider(o));
                 let mut due = o.end;
                 if st.head == HEAD_PENDING {
-                    due = due.min(o.t + if self.live_no_50s { chart.window_100 } else { chart.window_50 });
+                    due = due.min(o.t + self.max_hit_window(chart));
                 }
                 if st.next_nested < s.nested_len {
                     due = due.min(chart.nested[(s.nested_start + st.next_nested) as usize].t);
@@ -603,7 +978,7 @@ impl Game {
             };
             if click_kind {
                 self.state[i].tried = true;
-                self.click(chart, due, true, out);
+                self.click(chart, due, true, None, out);
                 return;
             }
         }
@@ -625,40 +1000,52 @@ impl Game {
             ObjectKind::Slider => {
                 let s = *chart.slider(o);
                 let st = self.state[i];
-                if st.head == HEAD_PENDING && (o.t + if self.live_no_50s { chart.window_100 } else { chart.window_50 }).min(o.end) == due {
+                if st.head == HEAD_PENDING && (o.t + self.max_hit_window(chart)).min(o.end) == due {
                     // Nobody clicked the head in time.
                     self.state[i].head = HEAD_MISSED;
+                    self.state[i].head_result = MISS;
                     self.combo = 0;
-                    self.hp_add(due, crate::hp::part_miss(chart.difficulty.hp));
+                    self.hp_add(due, crate::hp::part_miss_for(chart.difficulty.hp, self.experimental.drain_type));
+                    self.on_slider_break(due);
                     out(Event::SliderHead { object: i as u32, hit: false, t: due, error: 0 });
                 } else if st.next_nested < s.nested_len
                     && chart.nested[(s.nested_start + st.next_nested) as usize].t == due
                 {
                     let n = chart.nested[(s.nested_start + st.next_nested) as usize];
-                    self.track(chart, i, (n.x, n.y));
+                    self.track(chart, i, (n.x, n.y), due, out);
+                    if self.state[i].slot != OPEN {
+                        return;
+                    }
                     let hit = self.state[i].tracking;
                     self.state[i].next_nested += 1;
                     if hit {
                         self.state[i].hits += 1;
-                        self.score += match n.kind {
+                        let pts = match n.kind {
                             NestedKind::Tick => SCORE_SLIDER_TICK,
                             NestedKind::Repeat => SCORE_SLIDER_REPEAT,
                             NestedKind::Tail => SCORE_SLIDER_TAIL,
                         };
+                        if self.is_score_v2() {
+                            self.v2_combo_score += pts * (self.combo as u64 + 1);
+                            self.update_v2_score();
+                        } else {
+                            self.score += pts;
+                        }
                         self.add_combo();
-                        self.hp_add(due, crate::hp::part_hit(n.kind.into()));
+                        self.hp_add(due, crate::hp::part_hit_for(n.kind.into(), self.experimental.drain_type));
                     } else {
-                        self.hp_add(due, crate::hp::part_miss(chart.difficulty.hp));
+                        self.hp_add(due, crate::hp::part_miss_for(chart.difficulty.hp, self.experimental.drain_type));
                         if n.kind != NestedKind::Tail {
                             // Letting go early costs the 300 but not the combo.
                             self.combo = 0;
+                            self.on_slider_break(due);
                         }
                     }
                     out(Event::SliderPoint { object: i as u32, kind: n.kind, hit, t: due });
                 } else {
                     // The slider is over: grade it by how much of it was hit.
                     let (hits, total) = (self.state[i].hits, 1 + s.nested_len);
-                    let result = if hits == total {
+                    let mut result = if hits == total {
                         HitResult::Hit300
                     } else if hits * 2 >= total {
                         HitResult::Hit100
@@ -667,6 +1054,14 @@ impl Game {
                     } else {
                         HitResult::Miss
                     };
+                    // ScoreV2: slider head accuracy caps the slider's final judgement.
+                    if self.is_score_v2() && result != HitResult::Miss {
+                        match self.state[i].head_result {
+                            HIT50 => result = HitResult::Hit50,
+                            HIT100 if result == HitResult::Hit300 => result = HitResult::Hit100,
+                            _ => {}
+                        }
+                    }
                     self.state[i].tracking = false;
                     self.judge(chart, i, result, due, 0, false, out);
                 }
@@ -685,14 +1080,20 @@ impl Game {
     pub fn push_until(&mut self, input: Input, out: &mut impl FnMut(Event), stop: &impl Fn() -> bool) -> Option<Input> {
         let t = input.t.max(self.time);
         self.advance_to_until(t, out, stop);
-        if stop() || (self.live_spun_out && self.failed.is_some()) { return None; }
+        if stop() || (self.is_spun_out() && self.failed.is_some()) { return None; }
         let chart = Arc::clone(&self.chart);
+        let autopilot = self.mods & crate::mods::AUTOPILOT != 0;
+        if autopilot {
+            self.sync_autopilot_cursor(t);
+        }
         match input.kind {
             InputKind::Move { x, y } => {
-                self.cursor = (x, y);
+                if !autopilot {
+                    self.cursor = (x, y);
+                }
                 if self.mods & crate::mods::RELAX != 0 {
                     // Arriving late on an object whose time has come.
-                    self.click(&chart, t, true, out);
+                    self.click(&chart, t, true, None, out);
                     self.skip_settled();
                 }
             }
@@ -701,14 +1102,18 @@ impl Game {
                 let fresh = self.buttons & b.group() == 0;
                 self.buttons |= b as u8;
                 if fresh {
-                    self.click(&chart, t, false, out);
+                    self.click(&chart, t, false, Some(b.group()), out);
                     self.skip_settled();
                 }
             }
         }
         if stop() { return Some(Input { t, kind: input.kind }); }
+        if autopilot {
+            self.sync_autopilot_cursor(t);
+        }
         // The cursor or a button changed: re-evaluate everything that is
         // held rather than clicked.
+        let spun_out = self.is_spun_out();
         for i in self.first_open..chart.objects.len() {
             let o = &chart.objects[i];
             if o.t > t {
@@ -718,23 +1123,60 @@ impl Game {
                 continue;
             }
             match o.kind {
-                ObjectKind::Slider => self.track(&chart, i, chart.ball_at(o, t)),
-                ObjectKind::Spinner if !self.live_spun_out => self.spin(i, o, t, out),
-                ObjectKind::Spinner => {},
+                ObjectKind::Slider => self.track(&chart, i, chart.ball_at(o, t), t, out),
+                ObjectKind::Spinner if spun_out => {}
+                ObjectKind::Spinner if autopilot => {
+                    let down = self.held();
+                    let st = &mut self.state[i];
+                    if down {
+                        if !st.has_angle {
+                            st.has_angle = true;
+                            st.last_t = t;
+                        }
+                    } else {
+                        st.has_angle = false;
+                    }
+                }
+                ObjectKind::Spinner => self.spin(i, o, t, out),
                 ObjectKind::Circle => {}
             }
         }
+        self.skip_settled();
         Some(Input { t, kind: input.kind })
     }
 
     /// Following a slider: it starts with a button down and the cursor on
     /// the ball, and then holds within the larger follow circle.
-    fn track(&mut self, chart: &Chart, i: usize, ball: (Fx, Fx)) {
+    fn track(&mut self, chart: &Chart, i: usize, ball: (Fx, Fx), t: Time, out: &mut impl FnMut(Event)) {
+        if self.state[i].slot != OPEN || self.state[i].broken {
+            self.state[i].tracking = false;
+            return;
+        }
         let held = self.held();
-        let st = &mut self.state[i];
-        let reach = if st.tracking { chart.follow_radius } else { chart.radius } as i64;
+        let follow = self.follow_radius(chart);
+        let start_reach = if self.experimental.jigsaw1 || self.experimental.jigsaw2 {
+            chart.radius.min(follow)
+        } else {
+            chart.radius
+        };
+        let was_tracking = self.state[i].tracking;
+        let reach = if was_tracking { follow } else { start_reach } as i64;
         let (dx, dy) = ((self.cursor.0 - ball.0) as i64, (self.cursor.1 - ball.1) as i64);
-        st.tracking = held && dx * dx + dy * dy <= reach * reach;
+        let now_tracking = held && dx * dx + dy * dy <= reach * reach;
+        if self.experimental.strict_tracking && was_tracking && !now_tracking {
+            let s = chart.slider(&chart.objects[i]);
+            if self.state[i].next_nested < s.nested_len {
+                self.state[i].tracking = false;
+                self.state[i].broken = true;
+                if self.state[i].head == HEAD_PENDING {
+                    self.state[i].head = HEAD_MISSED;
+                    self.state[i].head_result = MISS;
+                }
+                self.judge(chart, i, HitResult::Miss, t, 0, true, out);
+                return;
+            }
+        }
+        self.state[i].tracking = now_tracking;
     }
 
     fn spin(&mut self, i: usize, o: &HitObject, t: Time, out: &mut impl FnMut(Event)) {
@@ -751,7 +1193,14 @@ impl Game {
             for turn in before + 1..=after {
                 // Bonus turns start a turn and a half past the requirement.
                 let bonus = turn * 2 >= o.extra as u64 + 5;
-                self.score += SCORE_SPIN + if bonus { SCORE_SPIN_BONUS } else { 0 };
+                if self.is_score_v2() {
+                    if bonus {
+                        self.v2_bonus_score += SCORE_SPIN_BONUS;
+                        self.update_v2_score();
+                    }
+                } else {
+                    self.score += SCORE_SPIN + if bonus { SCORE_SPIN_BONUS } else { 0 };
+                }
                 out(Event::Spin { object: i as u32, t, bonus });
             }
         }
@@ -761,7 +1210,7 @@ impl Game {
         st.last_t = t;
     }
 
-    fn click(&mut self, chart: &Chart, t: Time, relax: bool, out: &mut impl FnMut(Event)) {
+    fn click(&mut self, chart: &Chart, t: Time, relax: bool, key_group: Option<u8>, out: &mut impl FnMut(Event)) {
         let objects = &chart.objects;
         let r2 = chart.radius as i64 * chart.radius as i64;
         // The click goes to the earliest clickable object under the cursor
@@ -791,39 +1240,125 @@ impl Game {
         let Some(i) = target else { return };
         let o = &objects[i];
 
-        // Note lock: an earlier open object blocks this one unless the two
-        // are (almost) simultaneous.
-        let blocked =
-            (self.first_open..i).any(|j| self.state[j].slot == OPEN && objects[j].end + NOTELOCK_LENIENCY < o.t);
+        // Note lock: an earlier open object blocks this one according to `notelock_type`
+        // (0 = None, 1 = McOsu, 2 = Stable).
+        let blocked = match self.experimental.notelock_type {
+            0 => false,
+            1 => {
+                let w50 = self.window_50(chart);
+                (self.first_open..i).any(|j| {
+                    let prev = &objects[j];
+                    self.state[j].slot == OPEN
+                        && prev.end + NOTELOCK_LENIENCY < o.t
+                        && prev.t - w50 <= t
+                        && t <= prev.t
+                })
+            }
+            _ => (self.first_open..i)
+                .any(|j| self.state[j].slot == OPEN && objects[j].end + NOTELOCK_LENIENCY < o.t),
+        };
         if blocked {
             out(Event::Blocked { object: i as u32, t });
             return;
         }
 
+        // Full alternate: pressing the same logical key twice in a row on a hitobject is blocked.
+        if self.experimental.full_alternate {
+            if let Some(kg) = key_group {
+                if self.last_key_group != 0 && self.last_key_group == kg {
+                    return;
+                }
+                self.last_key_group = kg;
+            }
+        }
+
         let error = t - o.t;
         let off = error.abs();
+        let w300 = self.window_300(chart);
+        let w100 = self.window_100(chart);
+        let w50 = self.window_50(chart);
+        let max_w = self.max_hit_window(chart);
+
         if o.kind == ObjectKind::Slider {
-            // A slider head has no accuracy of its own: in the window or not.
-            let hit = off <= if self.live_no_50s { chart.window_100 } else { chart.window_50 };
+            if self.is_score_v2() {
+                let raw = if off <= w300 {
+                    HitResult::Hit300
+                } else if off <= w100 {
+                    HitResult::Hit100
+                } else if off <= w50 {
+                    HitResult::Hit50
+                } else {
+                    HitResult::Miss
+                };
+                let head_res = self.apply_experimental_result(raw);
+                let hit = head_res != HitResult::Miss;
+                if hit {
+                    self.state[i].head = HEAD_HIT;
+                    self.state[i].head_result = match head_res {
+                        HitResult::Hit300 => HIT300,
+                        HitResult::Hit100 => HIT100,
+                        HitResult::Hit50 => HIT50,
+                        HitResult::Miss => MISS,
+                    };
+                    self.state[i].hits += 1;
+                    self.v2_combo_score += SCORE_SLIDER_HEAD * (self.combo as u64 + 1);
+                    self.update_v2_score();
+                    self.add_combo();
+                    self.hp_add(t, crate::hp::part_hit_for(crate::hp::Part::Head, self.experimental.drain_type));
+                    if self.mods & crate::mods::PERFECT != 0 && head_res != HitResult::Hit300 {
+                        self.trigger_fail(t);
+                    }
+                } else {
+                    self.state[i].head = HEAD_MISSED;
+                    self.state[i].head_result = MISS;
+                    self.combo = 0;
+                    self.hp_add(t, crate::hp::part_miss_for(chart.difficulty.hp, self.experimental.drain_type));
+                    self.on_slider_break(t);
+                }
+                out(Event::SliderHead { object: i as u32, hit, t, error });
+                return;
+            }
+            // Classic ScoreV1 slider head: in the window or not.
+            let hit = off <= max_w;
             if hit {
                 self.state[i].head = HEAD_HIT;
                 self.state[i].hits += 1;
                 self.score += SCORE_SLIDER_HEAD;
                 self.add_combo();
-                self.hp_add(t, crate::hp::part_hit(crate::hp::Part::Head));
+                self.hp_add(t, crate::hp::part_hit_for(crate::hp::Part::Head, self.experimental.drain_type));
             } else {
                 self.state[i].head = HEAD_MISSED;
                 self.combo = 0;
-                self.hp_add(t, crate::hp::part_miss(chart.difficulty.hp));
+                self.hp_add(t, crate::hp::part_miss_for(chart.difficulty.hp, self.experimental.drain_type));
+                self.on_slider_break(t);
             }
             out(Event::SliderHead { object: i as u32, hit, t, error });
             return;
         }
-        let result = if off <= chart.window_300 {
+        let result = if self.mods & crate::mods::TARGET != 0 {
+            if off > w50 {
+                HitResult::Miss
+            } else {
+                let (dx, dy) = ((self.cursor.0 - o.x) as i64, (self.cursor.1 - o.y) as i64);
+                let dist2 = dx * dx + dy * dy;
+                let r300 = (chart.radius as f64 * self.experimental.target_300_percent.clamp(0.0, 1.0) as f64).round() as i64;
+                let r100 = (chart.radius as f64 * self.experimental.target_100_percent.clamp(0.0, 1.0) as f64).round() as i64;
+                let r50 = (chart.radius as f64 * self.experimental.target_50_percent.clamp(0.0, 1.0) as f64).round() as i64;
+                if dist2 <= r300 * r300 {
+                    HitResult::Hit300
+                } else if dist2 <= r100 * r100 {
+                    HitResult::Hit100
+                } else if dist2 <= r50 * r50 {
+                    HitResult::Hit50
+                } else {
+                    HitResult::Miss
+                }
+            }
+        } else if off <= w300 {
             HitResult::Hit300
-        } else if off <= chart.window_100 {
+        } else if off <= w100 {
             HitResult::Hit100
-        } else if off <= chart.window_50 {
+        } else if off <= w50 {
             HitResult::Hit50
         } else {
             // Only reachable early: late objects have already expired.
@@ -850,7 +1385,7 @@ impl Game {
         counts_combo: bool,
         out: &mut impl FnMut(Event),
     ) {
-        let result = if self.live_no_50s && result == HitResult::Hit50 { HitResult::Miss } else { result };
+        let result = self.apply_experimental_result(result);
         let slot = match result {
             HitResult::Miss => MISS,
             HitResult::Hit50 => HIT50,
@@ -859,22 +1394,37 @@ impl Game {
         };
         self.state[i].slot = slot;
         self.counts[(slot - MISS) as usize] += 1;
-        self.hp_add(t, crate::hp::result_delta(chart.difficulty.hp, result));
+        self.hp_add(t, crate::hp::result_delta_for(chart.difficulty.hp, result, self.experimental.drain_type));
         if result == HitResult::Miss {
             if counts_combo {
                 self.combo = 0;
             }
+            if self.mods & (crate::mods::SUDDEN_DEATH | crate::mods::PERFECT) != 0 {
+                self.trigger_fail(t);
+            }
+            if self.is_score_v2() {
+                self.update_v2_score();
+            }
         } else {
-            // Score V1: value + value/25 * (combo before the hit - 1) * multiplier,
-            // where the multiplier is difficulty times mods, truncated.
+            if self.mods & crate::mods::PERFECT != 0 && result != HitResult::Hit300 {
+                self.trigger_fail(t);
+            }
             let value = result.value() as u64;
-            let combo_factor = self.combo.saturating_sub(1) as u64;
-            let mod_multiplier = crate::mods::score_ppm(self.mods);
-            let mod_multiplier = if self.live_spun_out { mod_multiplier * 90 / 100 } else { mod_multiplier };
-            let multiplier = chart.score_multiplier as u64 * mod_multiplier;
-            self.score += value + combo_factor * (value / 25) * multiplier / 1_000_000;
-            if counts_combo {
-                self.add_combo();
+            if self.is_score_v2() {
+                self.v2_combo_score += value * (self.combo as u64 + 1);
+                if counts_combo {
+                    self.add_combo();
+                }
+                self.update_v2_score();
+            } else {
+                // Score V1: value + value/25 * (combo before the hit - 1) * multiplier,
+                // where the multiplier is difficulty times mods, truncated.
+                let combo_factor = self.combo.saturating_sub(1) as u64;
+                let multiplier = chart.score_multiplier as u64 * self.effective_mod_ppm();
+                self.score += value + combo_factor * (value / 25) * multiplier / 1_000_000;
+                if counts_combo {
+                    self.add_combo();
+                }
             }
         }
         out(Event::Judged { object: i as u32, result, t, error });
@@ -893,8 +1443,10 @@ impl Game {
         eat(&self.time.to_le_bytes());
         eat(&self.cursor.0.to_le_bytes());
         eat(&self.cursor.1.to_le_bytes());
-        eat(&[self.buttons]);
+        eat(&[self.buttons, self.last_key_group]);
         eat(&self.score.to_le_bytes());
+        eat(&self.v2_combo_score.to_le_bytes());
+        eat(&self.v2_bonus_score.to_le_bytes());
         eat(&self.combo.to_le_bytes());
         eat(&self.max_combo.to_le_bytes());
         // The bar as of now, not as of the last change: slicing time
@@ -905,7 +1457,7 @@ impl Game {
             eat(&c.to_le_bytes());
         }
         for s in &self.state {
-            eat(&[s.slot, s.head, s.tracking as u8, s.has_angle as u8]);
+            eat(&[s.slot, s.head, s.head_result, s.tracking as u8, s.broken as u8, s.has_angle as u8]);
             eat(&s.next_nested.to_le_bytes());
             eat(&s.hits.to_le_bytes());
             eat(&s.rotation.to_le_bytes());
@@ -1212,7 +1764,7 @@ mod tests {
         assert_eq!(play(crate::mods::HALF_TIME).score, 1200 + bonus(30));
         assert_ne!(play(0).state_hash, play(crate::mods::DOUBLE_TIME).state_hash);
         assert_eq!(crate::mods::parse("nc").map(crate::mods::speed), Ok(1.5));
-        assert!(crate::mods::parse("dt,ht").is_err() && crate::mods::parse("fl").is_err());
+        assert!(crate::mods::parse("dt,ht").is_err() && crate::mods::parse("zz").is_err());
     }
 
     #[test]
@@ -1771,5 +2323,513 @@ mod tests {
         }
         assert_eq!(a.summary(), b.summary());
         assert_eq!(a.summary().miss, 0);
+    }
+
+    // ---- SD, PF, SO, AP, TP, ScoreV2 & experimental mods -------------
+
+    #[test]
+    fn sudden_death_fails_on_miss_or_sliderbreak_not_100_or_tail() {
+        // 100 and 50 do not fail SD, but a Miss does.
+        let c = circles(&[(1000, 100.0, 100.0), (2000, 100.0, 100.0), (3000, 100.0, 100.0)]);
+        let mut r = Run { game: Game::with_mods(c.clone(), crate::mods::SUDDEN_DEATH), events: Vec::new() };
+        r.mv(0, 100.0, 100.0)
+            .tap(1_050_000, Button::K1) // 100
+            .tap(2_100_000, Button::K2); // 50
+        assert!(r.game.failed().is_none(), "100 and 50 must not fail SD");
+        r.until(3_200_000); // Miss on 3rd circle
+        assert_eq!(r.game.failed(), Some(3_119_500));
+        assert_eq!(r.game.hp(), 0.0);
+
+        // SD + NO_FAIL never fails.
+        let mut nf = Run {
+            game: Game::with_mods(c, crate::mods::SUDDEN_DEATH | crate::mods::NO_FAIL),
+            events: Vec::new(),
+        };
+        nf.until(4_000_000);
+        assert!(nf.game.failed().is_none());
+
+        // Slider tick miss (sliderbreak) fails SD immediately.
+        let mut sb = Run { game: Game::with_mods(slider_chart(1), crate::mods::SUDDEN_DEATH), events: Vec::new() };
+        sb.mv(900_000, 100.0, 100.0).press(1_000_000, Button::K1).release(1_100_000, Button::K1).until(1_600_000);
+        assert_eq!(sb.game.failed(), Some(1_500_000));
+        assert_eq!(sb.game.hp(), 0.0);
+
+        // Missing only slider tail does not break combo and does not fail SD.
+        let mut tail = Run { game: Game::with_mods(slider_chart(1), crate::mods::SUDDEN_DEATH), events: Vec::new() };
+        tail.mv(900_000, 100.0, 100.0).press(1_000_000, Button::K1);
+        ride(&mut tail, 1_000_000, 1_600_000);
+        tail.release(1_700_000, Button::K1).until(3_000_000);
+        assert!(tail.game.failed().is_none());
+    }
+
+    #[test]
+    fn perfect_mod_fails_on_any_non_300_or_sliderbreak() {
+        let c = circles(&[(1000, 100.0, 100.0), (2000, 100.0, 100.0)]);
+        // 300 passes, 100 fails immediately.
+        let mut r = Run {
+            game: Game::with_mods(c, crate::mods::SUDDEN_DEATH | crate::mods::PERFECT),
+            events: Vec::new(),
+        };
+        r.mv(0, 100.0, 100.0).tap(1_000_000, Button::K1);
+        assert!(r.game.failed().is_none());
+        r.tap(2_050_000, Button::K2); // Hit100
+        assert_eq!(r.game.failed(), Some(2_050_000));
+        assert_eq!(r.game.hp(), 0.0);
+
+        // Missing slider tail makes slider Hit100 -> fails PF.
+        let mut tail = Run {
+            game: Game::with_mods(slider_chart(1), crate::mods::PERFECT),
+            events: Vec::new(),
+        };
+        tail.mv(900_000, 100.0, 100.0).press(1_000_000, Button::K1);
+        ride(&mut tail, 1_000_000, 1_600_000);
+        tail.release(1_700_000, Button::K1).until(3_000_000);
+        assert_eq!(tail.game.failed(), Some(2_000_000));
+    }
+
+    #[test]
+    fn spun_out_mod_bit_auto_spins_without_live_flag() {
+        let mut r = Run { game: Game::with_mods(spinner_chart(), crate::mods::SPUN_OUT), events: Vec::new() };
+        r.until(3_100_000);
+        assert_eq!(r.results(), vec![(0, HitResult::Hit300, 0)]);
+        assert!(r.game.spinner_turns(0) > 15.0);
+        assert!(r.events.iter().any(|e| matches!(e, Event::Spin { bonus: true, .. })));
+    }
+
+    #[test]
+    fn autopilot_tracks_circles_sliders_and_spinners_without_mouse_moves() {
+        let mut b = builder();
+        b.circle(1_000_000, to_fx(100.0), to_fx(100.0));
+        b.circle(2_000_000, to_fx(400.0), to_fx(300.0));
+        b.slider(
+            3_000_000,
+            &[px(100.0, 100.0), px(300.0, 100.0)],
+            1,
+            1_000_000,
+            &[(3_500_000, NestedKind::Tick), (3_964_000, NestedKind::Tail)],
+        );
+        b.spinner(4_500_000, 6_500_000);
+        let chart = Arc::new(b.build());
+
+        // Non-AP game returns None for autopilot_cursor.
+        assert!(Game::new(chart.clone()).autopilot_cursor(1_000_000).is_none());
+        // Pure helper in auto.rs works directly on Chart.
+        assert_eq!(crate::auto::autopilot_cursor(&chart, 1_000_000), Some(px(100.0, 100.0)));
+        assert_eq!(crate::auto::autopilot_cursor(&chart, 3_500_000), Some(px(200.0, 100.0)));
+
+        let mut r = Run { game: Game::with_mods(chart, crate::mods::AUTOPILOT), events: Vec::new() };
+        assert_eq!(r.game.autopilot_cursor(1_000_000), Some(px(100.0, 100.0)));
+        // Even with misleading Move events far away, AP keeps cursor on objects.
+        r.mv(500_000, 0.0, 0.0)
+            .tap(1_000_000, Button::K1)
+            .mv(1_500_000, 0.0, 0.0)
+            .tap(2_000_000, Button::K2)
+            .press(3_000_000, Button::K1)
+            .release(4_000_000, Button::K1)
+            .press(4_500_000, Button::K1)
+            .release(6_500_000, Button::K1)
+            .until(7_000_000);
+        assert_eq!(
+            r.results(),
+            vec![
+                (0, HitResult::Hit300, 0),
+                (1, HitResult::Hit300, 0),
+                (2, HitResult::Hit300, 0),
+                (3, HitResult::Hit300, 0),
+            ]
+        );
+        assert_eq!(r.points(), vec![(NestedKind::Tick, true), (NestedKind::Tail, true)]);
+        assert_eq!(r.game.summary().miss, 0);
+    }
+
+    #[test]
+    fn target_practice_judges_circles_by_distance_from_center() {
+        let c = circles(&[(1000, 100.0, 100.0)]);
+        let radius = crate::from_fx(c.radius);
+        // Default thresholds: 0.5 -> 300, 0.7 -> 100, 0.95 -> 50, >0.95 -> Miss.
+        for (frac, time_off, expect) in [
+            (0.0, 90_000, HitResult::Hit300),   // centered, even late in 50 window -> 300
+            (0.45, 0, HitResult::Hit300),       // inside 0.5 * r -> 300
+            (0.60, 0, HitResult::Hit100),       // inside 0.7 * r -> 100
+            (0.85, 0, HitResult::Hit50),        // inside 0.95 * r -> 50
+            (0.98, 0, HitResult::Miss),         // inside circle but > 0.95 * r -> Miss
+            (0.0, -200_000, HitResult::Miss),   // outside timing window -> Miss
+        ] {
+            let mut r = Run { game: Game::with_mods(c.clone(), crate::mods::TARGET), events: Vec::new() };
+            r.mv(0, 100.0 + radius * frac, 100.0).tap(1_000_000 + time_off, Button::K1);
+            assert_eq!(r.results()[0].1, expect, "frac={frac}, time_off={time_off}");
+        }
+    }
+
+    #[test]
+    fn score_v2_judges_slider_head_accuracy_and_normalizes_score() {
+        // Slider head accuracy in ScoreV2:
+        for (offset, expect) in [
+            (0, HitResult::Hit300),
+            (50_000, HitResult::Hit100),
+            (100_000, HitResult::Hit50),
+        ] {
+            let mut r = Run { game: Game::with_mods(slider_chart(1), crate::mods::SCORE_V2), events: Vec::new() };
+            r.mv(900_000, 100.0, 100.0).press(1_000_000 + offset, Button::K1);
+            ride(&mut r, 1_000_000 + offset, 2_000_000);
+            r.release(2_000_001, Button::K1).until(3_000_000);
+            assert_eq!(r.results(), vec![(0, expect, 0)], "offset {offset}");
+        }
+
+        // Normalized 1,000,000 score on SS, scaled by mod multiplier.
+        let c = circles(&[(1000, 100.0, 100.0), (2000, 100.0, 100.0), (3000, 100.0, 100.0), (4000, 100.0, 100.0)]);
+        let ss = |mods: u32| {
+            let mut r = Run { game: Game::with_mods(c.clone(), crate::mods::SCORE_V2 | mods), events: Vec::new() };
+            r.mv(0, 100.0, 100.0);
+            for i in 0..4 {
+                r.tap((1000 + i * 1000) * MS, Button::K1);
+            }
+            r.game.summary().score
+        };
+        assert_eq!(ss(0), 1_000_000);
+        assert_eq!(ss(crate::mods::HIDDEN), 1_060_000);
+        assert_eq!(ss(crate::mods::EASY), 500_000);
+
+        // Non-SS gives strictly less than 1,000,000.
+        let mut r = Run { game: Game::with_mods(c, crate::mods::SCORE_V2), events: Vec::new() };
+        r.mv(0, 100.0, 100.0)
+            .tap(1_000_000, Button::K1)
+            .tap(2_000_000, Button::K1)
+            .tap(3_050_000, Button::K1) // 100
+            .tap(4_000_000, Button::K1);
+        assert!(r.game.score() > 500_000 && r.game.score() < 1_000_000, "score {}", r.game.score());
+    }
+
+    #[test]
+    fn experimental_no_100s_and_ming3012() {
+        let c = circles(&[(1000, 100.0, 100.0)]);
+        // no_100s: 300 stays 300, 100 becomes Miss, 50 stays 50.
+        let rules = crate::ExperimentalRules { no_100s: true, ..Default::default() };
+        for (offset, expect) in [(0, HitResult::Hit300), (50_000, HitResult::Miss), (100_000, HitResult::Hit50)] {
+            let mut r = Run::new(c.clone());
+            r.game.set_experimental(rules);
+            assert_eq!(r.game.experimental(), rules);
+            r.mv(0, 100.0, 100.0).tap(1_000_000 + offset, Button::K1);
+            assert_eq!(r.results()[0].1, expect, "no_100s offset {offset}");
+        }
+
+        // ming3012: 300 becomes Miss, 100 and 50 stay.
+        let rules = crate::ExperimentalRules { ming3012: true, ..Default::default() };
+        for (offset, expect) in [(0, HitResult::Miss), (50_000, HitResult::Hit100), (100_000, HitResult::Hit50)] {
+            let mut r = Run::new(c.clone());
+            r.game.set_experimental(rules);
+            r.mv(0, 100.0, 100.0).tap(1_000_000 + offset, Button::K1);
+            assert_eq!(r.results()[0].1, expect, "ming3012 offset {offset}");
+        }
+    }
+
+    #[test]
+    fn experimental_half_window_halves_windows_and_can_disallow_300s() {
+        // OD 8 windows: 31_500 / 75_500 / 119_500 -> halved: 15_750 / 37_750 / 59_750.
+        let c = circles(&[(1000, 100.0, 100.0)]);
+        let rules = crate::ExperimentalRules { half_window: true, half_window_allow_300s: true, ..Default::default() };
+        for (offset, expect) in [
+            (15_750, HitResult::Hit300),
+            (15_751, HitResult::Hit100),
+            (37_750, HitResult::Hit100),
+            (37_751, HitResult::Hit50),
+            (59_750, HitResult::Hit50),
+            (59_751, HitResult::Miss),
+        ] {
+            let mut r = Run::new(c.clone());
+            r.game.set_experimental(rules);
+            r.mv(0, 100.0, 100.0).tap(1_000_000 + offset, Button::K1).until(1_200_000);
+            assert_eq!(r.results()[0].1, expect, "half_window offset {offset}");
+        }
+
+        // With half_window_allow_300s = false, 300 downgrades to 100.
+        let rules_no_300 =
+            crate::ExperimentalRules { half_window: true, half_window_allow_300s: false, ..Default::default() };
+        let mut r = Run::new(c);
+        r.game.set_experimental(rules_no_300);
+        r.mv(0, 100.0, 100.0).tap(1_000_000, Button::K1);
+        assert_eq!(r.results()[0].1, HitResult::Hit100);
+    }
+
+    #[test]
+    fn experimental_full_alternate_blocks_repeated_key() {
+        let c = circles(&[(1000, 100.0, 100.0), (1500, 100.0, 100.0), (2000, 100.0, 100.0)]);
+        let rules = crate::ExperimentalRules { full_alternate: true, ..Default::default() };
+        let mut r = Run::new(c);
+        r.game.set_experimental(rules);
+        r.mv(0, 100.0, 100.0)
+            .tap(1_000_000, Button::K1) // hits 0
+            .press(1_500_000, Button::K1) // same key -> ignored!
+            .release(1_505_000, Button::K1)
+            .press(1_510_000, Button::M1) // twin of K1 -> also ignored!
+            .release(1_515_000, Button::M1)
+            .tap(1_520_000, Button::K2) // alternated -> hits 1
+            .tap(2_000_000, Button::K1); // alternated -> hits 2
+        assert_eq!(
+            r.results(),
+            vec![
+                (0, HitResult::Hit300, 0),
+                (1, HitResult::Hit300, 20_000),
+                (2, HitResult::Hit300, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn experimental_strict_tracking_breaks_immediately_on_loss() {
+        let rules = crate::ExperimentalRules { strict_tracking: true, ..Default::default() };
+        // Losing follow before tick immediately misses the slider and prevents re-catching.
+        let mut r = Run::new(slider_chart(1));
+        r.game.set_experimental(rules);
+        r.mv(900_000, 100.0, 100.0)
+            .press(1_000_000, Button::K1)
+            .release(1_200_000, Button::K1) // lost tracking -> immediate miss
+            .press(1_210_000, Button::K1); // cannot re-catch
+        assert_eq!(r.results(), vec![(0, HitResult::Miss, 0)]);
+        assert_eq!(r.game.combo(), 0);
+        assert!(!r.game.is_tracking(0));
+
+        // Releasing after the tail is already hit does not break the slider.
+        let mut ok = Run::new(slider_chart(1));
+        ok.game.set_experimental(rules);
+        ok.mv(900_000, 100.0, 100.0).press(1_000_000, Button::K1);
+        ride(&mut ok, 1_000_000, 1_970_000);
+        ok.release(1_975_000, Button::K1).until(3_000_000);
+        assert_eq!(ok.results(), vec![(0, HitResult::Hit300, 0)]);
+    }
+
+    #[test]
+    fn experimental_jigsaw_scales_slider_follow_circle() {
+        let c = slider_chart(1); // CS 4: radius ~36.5 px, default follow ~87.6 px.
+        let rules = crate::ExperimentalRules {
+            jigsaw1: true,
+            jigsaw_followcircle_radius_factor: 0.5, // ~18.25 px
+            ..Default::default()
+        };
+        let mut r = Run::new(c);
+        r.game.set_experimental(rules);
+        // At t=1.25s ball is at x=150.
+        r.mv(900_000, 150.0, 100.0).press(1_250_000, Button::K1);
+        assert!(r.game.is_tracking(0));
+        r.mv(1_250_000, 150.0 + 15.0, 100.0);
+        assert!(r.game.is_tracking(0), "15 px is inside 0.5x radius (~18.25 px)");
+        r.mv(1_250_000, 150.0 + 25.0, 100.0);
+        assert!(!r.game.is_tracking(0), "25 px is outside 0.5x radius");
+    }
+
+    #[test]
+    fn experimental_endless_loops_preserving_score_combo_and_hp() {
+        let c = circles(&[(1000, 100.0, 100.0), (2000, 100.0, 100.0)]);
+        let rules = crate::ExperimentalRules { endless: true, ..Default::default() };
+        let mut r = Run::new(c);
+        r.game.set_experimental(rules);
+        r.mv(0, 100.0, 100.0).tap(1_000_000, Button::K1);
+        assert!(!r.game.is_finished_for_endless(1_500_000));
+        r.tap(2_000_000, Button::K2);
+        assert!(r.game.is_finished_for_endless(2_000_000));
+
+        let score_after_1 = r.game.score();
+        let hp_after_1 = r.game.hp();
+        assert_eq!(r.game.combo(), 2);
+
+        r.game.reset_for_endless_loop();
+        assert!(!r.game.finished());
+        assert_eq!(r.game.score(), score_after_1);
+        assert_eq!(r.game.combo(), 2);
+        assert_eq!(r.game.hp(), hp_after_1);
+
+        // Play the second loop from t=0: combo and score continue!
+        r.mv(0, 100.0, 100.0).tap(1_000_000, Button::K1).tap(2_000_000, Button::K2);
+        assert_eq!(r.game.combo(), 4);
+        assert_eq!(r.game.summary().n300, 4);
+        assert!(r.game.score() > score_after_1);
+    }
+
+    #[test]
+    fn clone_from_preserves_experimental_rules_and_state() {
+        let c = circles(&[(1000, 100.0, 100.0), (2000, 100.0, 100.0)]);
+        let rules = crate::ExperimentalRules { full_alternate: true, half_window: true, ..Default::default() };
+        let mut a = Game::with_mods(c.clone(), crate::mods::SCORE_V2);
+        a.set_experimental(rules);
+        a.push(Input { t: 0, kind: InputKind::Move { x: to_fx(100.0), y: to_fx(100.0) } }, &mut |_| {});
+        a.push(Input { t: 1_000_000, kind: InputKind::Press(Button::K1) }, &mut |_| {});
+
+        let mut b = Game::new(c);
+        b.clone_from(&a);
+        assert_eq!(b.experimental(), rules);
+        assert_eq!(b.summary(), a.summary());
+        // Verify last_key_group was copied: K1 on object 1 is blocked on both.
+        a.push(Input { t: 1_050_000, kind: InputKind::Release(Button::K1) }, &mut |_| {});
+        b.push(Input { t: 1_050_000, kind: InputKind::Release(Button::K1) }, &mut |_| {});
+        a.push(Input { t: 2_000_000, kind: InputKind::Press(Button::K1) }, &mut |_| {});
+        b.push(Input { t: 2_000_000, kind: InputKind::Press(Button::K1) }, &mut |_| {});
+        assert_eq!(a.summary(), b.summary());
+        assert!(a.is_open(1) && b.is_open(1));
+    }
+
+    #[test]
+    fn notelock_policies_none_mcosu_and_stable() {
+        // OD 8: w50 = 119.5 ms. Circle 0 at 1000 ms (w50 starts at 880.5 ms, expires at 1119.5 ms).
+        let spaced = circles(&[(1000, 100.0, 100.0), (1200, 300.0, 100.0)]);
+
+        // Case A: t = 850 ms (before circle 0's w50, inside circle 1's 400 ms hittable range).
+        // Stable blocks; McOsu and None do not block.
+        for (nl, expect_blocked) in [(2, true), (1, false), (0, false)] {
+            let mut r = Run::new(spaced.clone());
+            r.game.set_experimental(crate::ExperimentalRules { notelock_type: nl, ..Default::default() });
+            r.mv(0, 300.0, 100.0).tap(850_000, Button::K1);
+            let blocked = r.events.iter().any(|e| matches!(e, Event::Blocked { object: 1, t: 850_000 }));
+            assert_eq!(blocked, expect_blocked, "case A notelock_type={nl}");
+            assert_eq!(r.game.is_open(1), expect_blocked, "case A open notelock_type={nl}");
+        }
+
+        // Case B: t = 950 ms (inside circle 0's [prev.t - w50, prev.t]).
+        // Stable and McOsu block; None does not block.
+        for (nl, expect_blocked) in [(2, true), (1, true), (0, false)] {
+            let mut r = Run::new(spaced.clone());
+            r.game.set_experimental(crate::ExperimentalRules { notelock_type: nl, ..Default::default() });
+            r.mv(0, 300.0, 100.0).tap(950_000, Button::K1);
+            let blocked = r.events.iter().any(|e| matches!(e, Event::Blocked { object: 1, t: 950_000 }));
+            assert_eq!(blocked, expect_blocked, "case B notelock_type={nl}");
+            assert_eq!(r.game.is_open(1), expect_blocked, "case B open notelock_type={nl}");
+        }
+
+        // Case C: fast stream — circle 0 at 1000 ms, circle 1 at 1050 ms.
+        // Clicking circle 1 at 1050 ms (after circle 0's o.t, while circle 0 is still open in late 50 window).
+        // Stable blocks; McOsu and None allow hitting circle 1 for a 300!
+        let fast = circles(&[(1000, 100.0, 100.0), (1050, 300.0, 100.0)]);
+        for (nl, expect_blocked) in [(2, true), (1, false), (0, false)] {
+            let mut r = Run::new(fast.clone());
+            r.game.set_experimental(crate::ExperimentalRules { notelock_type: nl, ..Default::default() });
+            r.mv(0, 300.0, 100.0).tap(1_050_000, Button::K1);
+            let blocked = r.events.iter().any(|e| matches!(e, Event::Blocked { object: 1, t: 1_050_000 }));
+            assert_eq!(blocked, expect_blocked, "case C notelock_type={nl}");
+            if !expect_blocked {
+                assert_eq!(r.results(), vec![(1, HitResult::Hit300, 0)], "case C hit notelock_type={nl}");
+            }
+        }
+    }
+
+    #[test]
+    fn hp_drain_policies_none_vr_stable_and_lazer() {
+        let chart = stream(50, 300);
+        assert!(chart.drain_rate > 0);
+
+        // 0 = None: no passive drain, no miss penalty, never fails, HP stays 1.0.
+        let mut none = Run::new(chart.clone());
+        none.game.set_experimental(crate::ExperimentalRules { drain_type: 0, ..Default::default() });
+        none.until(20_000_000);
+        assert!(none.game.failed().is_none());
+        assert_eq!(none.game.hp(), 1.0);
+        assert_eq!(none.game.hp_at(15_000_000), 1.0);
+
+        // 1 = VR vs 2 = Stable: half passive drain, softer miss penalty, higher 300 recovery.
+        let mut vr = Run::new(chart.clone());
+        vr.game.set_experimental(crate::ExperimentalRules { drain_type: 1, ..Default::default() });
+        let mut stable = Run::new(chart.clone());
+        stable.game.set_experimental(crate::ExperimentalRules { drain_type: 2, ..Default::default() });
+
+        // Idle passive drain before first miss closes (1_000_000..1_100_000): VR drains half as much.
+        vr.until(1_100_000);
+        stable.until(1_100_000);
+        let vr_lost = 1.0 - vr.game.hp();
+        let stable_lost = 1.0 - stable.game.hp();
+        assert!(vr_lost > 0.0 && stable_lost > 0.0);
+        assert!((vr_lost * 2.0 - stable_lost).abs() < 1e-4, "vr_lost={vr_lost}, stable_lost={stable_lost}");
+
+        // Miss circle 0 -> VR loses less HP than Stable.
+        vr.until(1_120_000);
+        stable.until(1_120_000);
+        let vr_after_miss = vr.game.hp();
+        let stable_after_miss = stable.game.hp();
+        assert!(vr_after_miss > stable_after_miss, "vr={vr_after_miss}, stable={stable_after_miss}");
+
+        // Hit circle 1 (at 1300 ms) for 300 -> VR recovers more HP than Stable.
+        vr.mv(1_200_000, 100.0, 100.0).tap(1_300_000, Button::K1);
+        stable.mv(1_200_000, 100.0, 100.0).tap(1_300_000, Button::K1);
+        assert!(
+            vr.game.hp() - vr_after_miss > stable.game.hp() - stable_after_miss,
+            "VR 300 recovery should exceed Stable"
+        );
+
+        // 3 = Lazer: zero passive drain during long idle gap, HP only changes on judgements.
+        let mut lb = ChartBuilder::new(Difficulty { cs: 4.0, od: 8.0, ar: 9.0, hp: 5.0 });
+        lb.circle(1_000 * MS, to_fx(100.0), to_fx(100.0));
+        for i in 0..12 {
+            lb.circle((20_000 + i * 500) * MS, to_fx(100.0), to_fx(100.0));
+        }
+        let lazer_chart = Arc::new(lb.build());
+        let mut lazer = Run::new(lazer_chart.clone());
+        lazer.game.set_experimental(crate::ExperimentalRules { drain_type: 3, ..Default::default() });
+        // Hit first circle, then sit idle for ~19 seconds: zero passive drain!
+        lazer.mv(0, 100.0, 100.0).tap(1_000_000, Button::K1).until(19_900_000);
+        assert_eq!(lazer.game.hp(), 1.0);
+        assert_eq!(lazer.game.hp_at(19_900_000), 1.0);
+        // Miss circle 1 (at 20_000 ms, expires 20_119.5 ms): HP drops!
+        lazer.until(20_120_000);
+        let hp_after_one_miss = lazer.game.hp();
+        assert!(hp_after_one_miss < 1.0 && hp_after_one_miss > 0.0, "hp={hp_after_one_miss}");
+        // Hit circle 2 (at 20_500 ms) for 300: HP recovers!
+        lazer.tap(20_500_000, Button::K1);
+        assert!(lazer.game.hp() > hp_after_one_miss);
+        // Miss remaining circles: HP hits 0 and fails (drain_kill defaults to true).
+        lazer.until(30_000_000);
+        assert!(lazer.game.failed().is_some());
+        assert_eq!(lazer.game.hp(), 0.0);
+
+        // Lazer miss penalty scales with chart.difficulty.hp (HP 10 > HP 2).
+        let mut lo_hp = ChartBuilder::new(Difficulty { cs: 4.0, od: 8.0, ar: 9.0, hp: 2.0 });
+        lo_hp.circle(1_000 * MS, to_fx(100.0), to_fx(100.0));
+        let mut hi_hp = ChartBuilder::new(Difficulty { cs: 4.0, od: 8.0, ar: 9.0, hp: 10.0 });
+        hi_hp.circle(1_000 * MS, to_fx(100.0), to_fx(100.0));
+        let mut g_lo = Run::new(Arc::new(lo_hp.build()));
+        let mut g_hi = Run::new(Arc::new(hi_hp.build()));
+        let lazer_rules = crate::ExperimentalRules { drain_type: 3, ..Default::default() };
+        g_lo.game.set_experimental(lazer_rules);
+        g_hi.game.set_experimental(lazer_rules);
+        g_lo.until(1_200_000);
+        g_hi.until(1_200_000);
+        assert!(g_hi.game.hp() < g_lo.game.hp(), "HP 10 miss must drain more than HP 2");
+    }
+
+    #[test]
+    fn drain_kill_false_survives_zero_hp_with_full_score_multiplier_and_respects_sd_pf() {
+        let chart = stream(50, 300);
+
+        // Missing everything with drain_kill = false drains HP to 0.0 without failing.
+        let mut r = Run::new(chart.clone());
+        r.game.set_experimental(crate::ExperimentalRules { drain_kill: false, ..Default::default() });
+        r.until(20_000_000);
+        assert!(r.game.failed().is_none());
+        assert_eq!(r.game.hp(), 0.0);
+        assert_eq!(r.game.hp_at(20_000_000), 0.0);
+
+        // Score multiplier remains 1.0x (not halved like NO_FAIL).
+        let small = circles(&[(1000, 100.0, 100.0), (1500, 100.0, 100.0), (2000, 100.0, 100.0)]);
+        let mut normal = Run::new(small.clone());
+        let mut no_kill = Run::new(small.clone());
+        no_kill.game.set_experimental(crate::ExperimentalRules { drain_kill: false, ..Default::default() });
+        for run in [&mut normal, &mut no_kill] {
+            run.mv(0, 100.0, 100.0)
+                .tap(1_000_000, Button::K1)
+                .tap(1_500_000, Button::K2)
+                .tap(2_000_000, Button::K1);
+        }
+        assert_eq!(no_kill.game.score(), normal.game.score());
+
+        // SD still fails on miss even when drain_kill = false.
+        let mut sd = Run { game: Game::with_mods(small.clone(), crate::mods::SUDDEN_DEATH), events: Vec::new() };
+        sd.game.set_experimental(crate::ExperimentalRules { drain_kill: false, ..Default::default() });
+        sd.until(1_200_000);
+        assert_eq!(sd.game.failed(), Some(1_119_500));
+
+        // PF still fails on non-300 even when drain_kill = false.
+        let mut pf = Run {
+            game: Game::with_mods(small, crate::mods::SUDDEN_DEATH | crate::mods::PERFECT),
+            events: Vec::new(),
+        };
+        pf.game.set_experimental(crate::ExperimentalRules { drain_kill: false, ..Default::default() });
+        pf.mv(0, 100.0, 100.0).tap(1_050_000, Button::K1);
+        assert_eq!(pf.game.failed(), Some(1_050_000));
     }
 }

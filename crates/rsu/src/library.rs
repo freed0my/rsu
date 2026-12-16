@@ -258,11 +258,11 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
 /// Scan `songs`, using and refreshing the cache file. `done` counts files
 /// as they are handled, out of `total`. Returns the maps sorted for display
 /// and how many files had to be parsed.
-pub fn scan(songs: &Path, cache_file: &Path, done: &AtomicUsize, total: &AtomicUsize) -> (Vec<MapInfo>, usize) {
+fn scan(songs: &Path, cache_file: Option<&Path>, done: &AtomicUsize, total: &AtomicUsize) -> (Vec<MapInfo>, usize) {
     let mut files = Vec::new();
     collect(songs, &mut files);
     total.store(files.len(), Ordering::Relaxed);
-    let mut cache = read_cache(cache_file);
+    let mut cache = cache_file.map(read_cache).unwrap_or_default();
     let mut parsed = 0;
     let mut lines = vec![HEADER.to_string()];
     let mut maps = Vec::new();
@@ -284,7 +284,7 @@ pub fn scan(songs: &Path, cache_file: &Path, done: &AtomicUsize, total: &AtomicU
         maps.extend(entry.info.map(|info| MapInfo { added: mtime, ..info }));
         done.fetch_add(1, Ordering::Relaxed);
     }
-    if parsed > 0 || !cache.is_empty() {
+    if let Some(cache_file) = cache_file.filter(|_| parsed > 0 || !cache.is_empty()) {
         // Write beside the target and rename, so a crash cannot leave half a file.
         let tmp = cache_file.with_extension("tmp");
         let written = cache_file
@@ -335,10 +335,15 @@ fn rate(maps: &mut [MapInfo], songs: &Path) {
 }
 
 pub fn cache_file() -> Option<PathBuf> {
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .map(|d| d.join("takt/library"))
+    cache_path(cfg!(windows), |name| std::env::var_os(name).map(PathBuf::from))
+}
+
+fn cache_path(windows: bool, env: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    let dir = |name| env(name).filter(|p| !p.as_os_str().is_empty());
+    dir("XDG_CACHE_HOME")
+        .or_else(|| if windows { dir("LOCALAPPDATA") } else { None })
+        .or_else(|| dir("HOME").map(|h| h.join(".cache")))
+        .map(|d| d.join("takt").join("library"))
 }
 
 /// Everything the song browser shows.
@@ -369,8 +374,8 @@ impl Scan {
         let (d, t) = (done.clone(), total.clone());
         let spawned = std::thread::Builder::new().name("rsu-library".into()).spawn(move || {
             let started = std::time::Instant::now();
-            let cache = cache_file().unwrap_or_else(|| PathBuf::from("/nonexistent/rsu-library"));
-            let (mut maps, parsed) = scan(&songs, &cache, &d, &t);
+            let cache = cache_file();
+            let (mut maps, parsed) = scan(&songs, cache.as_deref(), &d, &t);
             rate(&mut maps, &songs);
             group(&mut maps);
             eprintln!(
@@ -398,6 +403,21 @@ impl Scan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_location_respects_platform_and_overrides() {
+        let env = |key: &str| match key {
+            "LOCALAPPDATA" => Some(PathBuf::from("local")),
+            "HOME" => Some(PathBuf::from("home")),
+            _ => None,
+        };
+        assert_eq!(cache_path(true, env), Some(PathBuf::from("local/takt/library")));
+        assert_eq!(cache_path(false, env), Some(PathBuf::from("home/.cache/takt/library")));
+        assert_eq!(cache_path(true, |_| None), None);
+        assert_eq!(cache_path(true, |_| Some(PathBuf::new())), None);
+        let override_dir = |key: &str| if key == "XDG_CACHE_HOME" { Some(PathBuf::from("custom")) } else { env(key) };
+        assert_eq!(cache_path(true, override_dir), Some(PathBuf::from("custom/takt/library")));
+    }
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rsu-library-test-{name}-{}", std::process::id()));
@@ -433,7 +453,7 @@ CircleSize:4\nOverallDifficulty:8\nApproachRate:9\nHPDrainRate:5\n[Events]\n0,0,
         let cache = dir.join("cache/library");
         let (done, total) = (AtomicUsize::new(0), AtomicUsize::new(0));
 
-        let (maps, parsed) = scan(&songs, &cache, &done, &total);
+        let (maps, parsed) = scan(&songs, Some(&cache), &done, &total);
         assert_eq!((total.load(Ordering::Relaxed), done.load(Ordering::Relaxed), parsed), (4, 4, 4));
         let titles: Vec<_> = maps.iter().map(|m| m.title.as_str()).collect();
         assert_eq!(titles, ["Zebra", "Apple"], "only osu! standard maps with objects, folder by folder");
@@ -445,14 +465,14 @@ CircleSize:4\nOverallDifficulty:8\nApproachRate:9\nHPDrainRate:5\n[Events]\n0,0,
         assert_eq!(maps[1].md5, md5(&std::fs::read(songs.join("2 set/nested/a.OSU")).unwrap()));
 
         // Nothing changed: everything comes from the cache, unplayable files included.
-        let (again, parsed) = scan(&songs, &cache, &AtomicUsize::new(0), &AtomicUsize::new(0));
+        let (again, parsed) = scan(&songs, Some(&cache), &AtomicUsize::new(0), &AtomicUsize::new(0));
         assert_eq!(parsed, 0);
         assert_eq!(again, maps);
 
         // A changed file is read again; a deleted one disappears.
         std::fs::write(songs.join("1 set/b.osu"), map("Zebra Remix", 0, 12)).unwrap();
         std::fs::remove_file(songs.join("2 set/nested/a.OSU")).unwrap();
-        let (third, parsed) = scan(&songs, &cache, &AtomicUsize::new(0), &AtomicUsize::new(0));
+        let (third, parsed) = scan(&songs, Some(&cache), &AtomicUsize::new(0), &AtomicUsize::new(0));
         assert_eq!(parsed, 1);
         assert_eq!(third.iter().map(|m| m.title.as_str()).collect::<Vec<_>>(), ["Zebra Remix"]);
         let _ = std::fs::remove_dir_all(dir);
@@ -466,10 +486,10 @@ CircleSize:4\nOverallDifficulty:8\nApproachRate:9\nHPDrainRate:5\n[Events]\n0,0,
         std::fs::write(songs.join("a.osu"), map("Tabs\tand\ttabs", 0, 2)).unwrap();
         let cache = dir.join("library");
         std::fs::write(&cache, "some other file\nwith\tlines").unwrap();
-        let (maps, parsed) = scan(&songs, &cache, &AtomicUsize::new(0), &AtomicUsize::new(0));
+        let (maps, parsed) = scan(&songs, Some(&cache), &AtomicUsize::new(0), &AtomicUsize::new(0));
         assert_eq!((maps.len(), parsed), (1, 1));
         // The rewritten cache round-trips, tabs in titles and all.
-        let (again, parsed) = scan(&songs, &cache, &AtomicUsize::new(0), &AtomicUsize::new(0));
+        let (again, parsed) = scan(&songs, Some(&cache), &AtomicUsize::new(0), &AtomicUsize::new(0));
         assert_eq!(parsed, 0);
         assert_eq!(again[0].title, "Tabs and tabs");
         let _ = std::fs::remove_dir_all(dir);

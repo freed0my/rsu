@@ -55,6 +55,17 @@ const SETTLE: Time = 3 * MS;
 /// it will be. Real time; at a speed mod it is more of the map.
 const SPECULATE: Time = 6 * MS;
 
+/// A single judged hit error sample recorded during play for the results
+/// scatter graph.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HitSample {
+    /// Normalized map position across `[first_obj_t, last_obj_end]` (`0.0..=1.0`).
+    pub time_frac: f32,
+    /// Signed timing error in milliseconds (negative = early, positive = late).
+    pub error_ms: f32,
+    pub result: rsu_core::HitResult,
+}
+
 /// Something that just happened and is still being shown.
 #[derive(Clone, Copy)]
 struct Effect {
@@ -82,6 +93,8 @@ struct Feedback {
     /// it was started), so that the judgement does not sound them again.
     planned: [(u32, Time, bool); 64],
     planned_next: usize,
+    /// Number of slider breaks (missed slider head, tick, or repeat).
+    sliderbreaks: u32,
 }
 
 /// Samples to play for one slider part.
@@ -297,6 +310,9 @@ impl Feedback {
                 self.cue(sounds.objects.get(object as usize).and_then(|c| c.edges.first()), true, o.x);
                 self.timing(error);
             }
+            Event::SliderHead { hit: false, .. } => {
+                self.sliderbreaks = self.sliderbreaks.saturating_add(1);
+            }
             Event::SliderPoint { object, kind, hit: true, t } => {
                 let o = &chart.objects[object as usize];
                 let ball = chart.ball_at(o, t);
@@ -310,6 +326,9 @@ impl Feedback {
                     _ => point_sound(chart, cues, o, kind, t),
                 };
                 self.cue(sound, false, ball.0);
+            }
+            Event::SliderPoint { hit: false, kind, .. } if kind != NestedKind::Tail => {
+                self.sliderbreaks = self.sliderbreaks.saturating_add(1);
             }
             // A turn beyond what the spinner needed.
             Event::Spin { bonus: true, t, .. } => {
@@ -558,6 +577,15 @@ pub struct Play {
     /// The player's own playback rate in percent (0: what the mods give).
     pub rate_pct: u16,
     pub practice: PracticeDifficulty,
+    /// McOsu experimental visual, timing, and camera modifiers.
+    pub experimental: rsu_core::ExperimentalRules,
+    /// McOsu HUD, playfield border, input overlay, and gameplay visual settings.
+    pub settings: crate::config::McOsuSettings,
+    /// Optional base BPM of the beatmap (for live stats HUD; 0 if unknown).
+    pub bpm: f32,
+    /// Input overlay state for `[K1, K2, M1, M2]`.
+    key_held: [bool; 4],
+    key_counts: [u32; 4],
     /// What to play when; may be empty (silent).
     pub(crate) sounds: MapSounds,
     /// The looping sounds wanted as of the last update: a held slider's,
@@ -589,8 +617,12 @@ pub struct Play {
     /// This frame's inputs, gathered from all sources before sorting.
     pending: Vec<Input>,
     feedback: Feedback,
+    /// All judged object samples recorded during play (preallocated in `Play::new`).
+    hit_samples: Vec<HitSample>,
     /// First object that may still need drawing.
     draw_from: usize,
+    /// Reusable draw-order buffer (avoids per-frame heap allocation).
+    draw_order: Vec<usize>,
     /// Map time of the frame being drawn.
     pub now: Time,
     pub done: bool,
@@ -601,15 +633,40 @@ pub struct Play {
     /// smoothing), and when it was last moved.
     hp_shown: f32,
     hp_moved: Option<std::time::Instant>,
+    /// Smoothed Flashlight state (radius multiplier, darkness alpha, slider-hold dim).
+    fl_radius_scale: f32,
+    fl_dim_alpha: f32,
+    fl_slider_dim: f32,
     /// Playback speed and pause state, for display only.
     pub view_speed: f32,
     pub view_paused: bool,
+    /// Precomputed difficulty attributes for live PP & total stars HUD.
+    pub difficulty: rsu_core::pp::DifficultyAttributes,
+    /// Normalized strain buckets (`0.0..=1.0`) precomputed in `set_difficulty`.
+    strain_bars: Vec<f32>,
+    /// Precomputed SS PP for the chart at its current mods and playback rate.
+    perfect_pp: f64,
+    /// Set to `true` when practice checkpoints or live scrubbing are used so
+    /// the session layer knows not to save a ranked score or replay.
+    pub practice_used: bool,
+    /// Quick-save checkpoint `(map_time, game_state)`.
+    checkpoint: Option<(Time, Game)>,
+    /// Periodic live-play keyframes for fast backward/forward scrubbing.
+    live_keyframes: Vec<(Time, Game)>,
+    /// Clean initial `Game` snapshot at `t = 0` for scrubbing before the first keyframe.
+    initial_game: Game,
+    /// Whether the interactive scrubbing timeline overlay is currently visible.
+    pub scrubbing_visible: bool,
 }
 
 /// How long before the next object a skippable stretch starts to be offered.
 const SKIP_AFTER: Time = 5_000 * MS;
 /// How long before the object a skip lands.
 const SKIP_LEAD: Time = 2_500 * MS;
+/// Map-time spacing between periodic live keyframes for practice scrubbing.
+const LIVE_KEYFRAME_INTERVAL: Time = 2_000 * MS;
+/// Maximum number of live keyframes retained to keep memory overhead tiny.
+const MAX_LIVE_KEYFRAMES: usize = 120;
 
 impl Play {
     pub fn new(
@@ -622,8 +679,15 @@ impl Play {
         sounds: MapSounds,
         playback: Option<Playback>,
     ) -> Play {
-        let mut game = Game::with_mods(chart.clone(), mods);
+        let game_mods = if playback.is_some() {
+            mods & !(rsu_core::mods::SPUN_OUT | rsu_core::mods::SUDDEN_DEATH | rsu_core::mods::PERFECT)
+        } else {
+            mods
+        };
+        let mut game = Game::with_mods(chart.clone(), game_mods);
         if playback.is_none() && mods & rsu_core::mods::SPUN_OUT != 0 { game.enable_live_spun_out(); }
+        let initial_game = game.clone();
+        let hit_samples_cap = chart.objects.len().min(4096);
         Play {
             game,
             chart,
@@ -632,6 +696,11 @@ impl Play {
             mods,
             rate_pct: 0,
             practice: PracticeDifficulty::default(),
+            experimental: rsu_core::ExperimentalRules::default(),
+            settings: crate::config::McOsuSettings::default(),
+            bpm: 0.0,
+            key_held: [false; 4],
+            key_counts: [0; 4],
             sounds,
             loops: [None; 2],
             loop_from: 0,
@@ -657,16 +726,30 @@ impl Play {
                 cues_len: 0,
                 planned: [(u32::MAX, 0, false); 64],
                 planned_next: 0,
+                sliderbreaks: 0,
             },
+            hit_samples: Vec::with_capacity(hit_samples_cap),
             draw_from: 0,
+            draw_order: Vec::with_capacity(128),
             now: Time::MIN,
             done: false,
             failed: false,
             retry_requested: false,
             hp_shown: 1.0,
             hp_moved: None,
+            fl_radius_scale: 1.0,
+            fl_dim_alpha: 1.0,
+            fl_slider_dim: 0.0,
             view_speed: 1.0,
             view_paused: false,
+            difficulty: rsu_core::pp::DifficultyAttributes::default(),
+            strain_bars: Vec::new(),
+            perfect_pp: 0.0,
+            practice_used: false,
+            checkpoint: None,
+            live_keyframes: Vec::new(),
+            initial_game,
+            scrubbing_visible: false,
         }
     }
 
@@ -679,6 +762,399 @@ impl Play {
     /// How fast the map runs: the mods' speed, or the player's own rate.
     pub fn speed(&self) -> f64 {
         rsu_core::mods::speed_with(self.mods, self.rate_pct)
+    }
+
+    /// Set the McOsu experimental visual, timing, and camera rules.
+    pub fn set_experimental(&mut self, rules: rsu_core::ExperimentalRules) {
+        self.experimental = rules;
+    }
+
+    /// Current McOsu experimental visual, timing, and camera rules.
+    pub fn experimental(&self) -> rsu_core::ExperimentalRules {
+        self.experimental
+    }
+
+    /// Update McOsu HUD, playfield border, input overlay, and visual settings.
+    pub fn set_settings(&mut self, s: crate::config::McOsuSettings) {
+        self.settings = s;
+    }
+
+    /// Cache precomputed difficulty attributes, strain graph buckets, and SS PP.
+    pub fn set_difficulty(&mut self, attrs: rsu_core::pp::DifficultyAttributes, rate: f64) {
+        self.strain_bars = attrs.strain_buckets(120);
+        self.perfect_pp = rsu_core::pp::Performance::perfect(&attrs, &self.chart, self.mods, rate).pp;
+        self.difficulty = attrs;
+    }
+
+    /// Save the current map time and game state as a practice checkpoint.
+    pub fn quick_save(&mut self) -> Time {
+        let t = self.now;
+        match &mut self.checkpoint {
+            Some((saved_t, saved_game)) => {
+                *saved_t = t;
+                saved_game.clone_from(&self.game);
+            }
+            None => {
+                self.checkpoint = Some((t, self.game.clone()));
+            }
+        }
+        t
+    }
+
+    /// Restore the previously saved practice checkpoint, if any.
+    pub fn quick_load(&mut self) -> Option<Time> {
+        let saved_t = {
+            let (t, saved_game) = self.checkpoint.as_ref()?;
+            self.game.clone_from(saved_game);
+            *t
+        };
+        self.now = saved_t;
+        self.failed = false;
+        self.done = false;
+        self.retry_requested = false;
+        if self.playback.is_none() {
+            self.practice_used = true;
+        }
+        self.pending.clear();
+        self.key_held = [false; 4];
+        self.loops = [None; 2];
+        self.feedback.effects = [None; 64];
+        self.feedback.cues_len = 0;
+        self.draw_from = 0;
+        self.loop_from = 0;
+        self.live_keyframes.retain(|(t, _)| *t <= saved_t);
+        self.hp_shown = self.game.hp_at(saved_t).clamp(0.0, 1.0);
+        Some(saved_t)
+    }
+
+    /// Map time of the currently saved practice checkpoint, if any.
+    pub fn checkpoint_time(&self) -> Option<Time> {
+        self.checkpoint.as_ref().map(|(t, _)| *t)
+    }
+
+    /// Scrub playback or live practice play to `target_t` (clamped to
+    /// `[0, end_time()]`), restoring from the nearest earlier keyframe and
+    /// fast-forwarding cleanly.
+    pub fn scrub_to(&mut self, target_t: Time) -> Time {
+        let target_t = target_t.clamp(0, self.end_time().max(0));
+        if let Some(pb) = &mut self.playback {
+            let k = pb.keyframes.partition_point(|k| k.t <= target_t).saturating_sub(1);
+            let keyframe = &pb.keyframes[k];
+            self.game.clone_from(&keyframe.game);
+            pb.next = keyframe.next;
+            let mut sink = |_| {};
+            while pb.next < pb.inputs.len() && pb.inputs[pb.next].t <= target_t {
+                self.game.push(pb.inputs[pb.next], &mut sink);
+                pb.next += 1;
+            }
+            self.game.advance_to(target_t, &mut sink);
+            pb.seeks += 1;
+        } else {
+            let saved_exp = self.game.experimental();
+            let k = self.live_keyframes.partition_point(|(t, _)| *t <= target_t);
+            if k > 0 {
+                self.game.clone_from(&self.live_keyframes[k - 1].1);
+            } else {
+                self.game.clone_from(&self.initial_game);
+            }
+            self.live_keyframes.truncate(k);
+            // Fast-forward without HP drain/fail so scrubbing in practice never kills the run.
+            let mut scrub_exp = saved_exp;
+            scrub_exp.drain_type = rsu_core::hp::DRAIN_NONE;
+            scrub_exp.drain_kill = false;
+            self.game.set_experimental(scrub_exp);
+            self.game.advance_to(target_t, &mut |_| {});
+            self.game.set_experimental(saved_exp);
+            self.practice_used = true;
+        }
+        self.now = target_t;
+        self.failed = false;
+        self.done = false;
+        self.retry_requested = false;
+        self.pending.clear();
+        self.key_held = [false; 4];
+        self.loops = [None; 2];
+        self.feedback.effects = [None; 64];
+        self.feedback.cues_len = 0;
+        self.draw_from = 0;
+        self.loop_from = 0;
+        self.hp_shown = self.game.hp_at(target_t).clamp(0.0, 1.0);
+        target_t
+    }
+
+    /// Screen rectangle of the interactive scrubbing timeline bar.
+    pub fn timeline_rect(w: f32, h: f32) -> crate::ui::Rect {
+        let bar_w = w * 0.76;
+        let bar_h = (44.0 * (h / 768.0)).clamp(28.0, 68.0);
+        let x = w * 0.12;
+        let y = (h - bar_h - (18.0 * (h / 768.0)).max(10.0)).max(0.0);
+        crate::ui::Rect::new(x, y, bar_w, bar_h)
+    }
+
+    /// Map a window-pixel pointer position inside [`Self::timeline_rect`] to a
+    /// map time in `[0, self.end_time()]`.
+    pub fn timeline_time_at(&self, x: f32, y: f32, w: f32, h: f32) -> Option<Time> {
+        let rect = Self::timeline_rect(w, h);
+        if !rect.contains(x, y) || rect.w <= 0.0 {
+            return None;
+        }
+        let frac = ((x - rect.x) / rect.w).clamp(0.0, 1.0);
+        let end = self.end_time().max(0);
+        Some((end as f64 * frac as f64).round() as Time)
+    }
+
+    /// Record a key press on the input overlay (`0=K1, 1=K2, 2=M1, 3=M2`).
+    pub fn record_key_press(&mut self, slot: usize) {
+        if slot < 4 {
+            self.key_counts[slot] = self.key_counts[slot].saturating_add(1);
+            self.key_held[slot] = true;
+        }
+    }
+
+    /// Set the held state for an input overlay slot (`0=K1, 1=K2, 2=M1, 3=M2`).
+    pub fn set_key_held(&mut self, slot: usize, held: bool) {
+        if slot < 4 {
+            self.key_held[slot] = held;
+        }
+    }
+
+    /// Number of slider breaks recorded so far in this play.
+    pub fn sliderbreaks(&self) -> u32 {
+        self.feedback.sliderbreaks
+    }
+
+    /// Dynamic speed multiplier for the `Timewarp` experimental mod: ramps
+    /// smoothly from `1.0` at the first object to `experimental.timewarp_multiplier`
+    /// at the last object. Returns `1.0` when `timewarp` is disabled.
+    pub fn dynamic_speed_multiplier(&self, now_us: i64) -> f64 {
+        if !self.experimental.timewarp {
+            return 1.0;
+        }
+        let progress = self.map_span_progress(now_us) as f64;
+        let target = (self.experimental.timewarp_multiplier as f64).clamp(0.1, 4.0);
+        1.0 + (target - 1.0) * progress
+    }
+
+    /// Cursor opacity under the `Fading Cursor` mod, respecting both
+    /// `experimental.fading_cursor` (with `fading_cursor_combo`) and legacy
+    /// `practice.fading_cursor`.
+    pub fn fading_cursor_opacity(&self, paused: bool) -> f32 {
+        let enabled = self.experimental.fading_cursor || self.practice.fading_cursor;
+        if enabled && !paused && !self.view_paused {
+            let threshold = self.experimental.fading_cursor_combo.max(1) as f32;
+            1.0 - (self.game.combo() as f32 / threshold).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// Progress in `[0.0, 1.0]` across the beatmap's object span.
+    fn map_span_progress(&self, now: Time) -> f32 {
+        let first = self.chart.objects.first().map_or(0, |o| o.t);
+        let last = self.chart.objects.last().map_or(0, |o| o.end.max(o.t));
+        let span = (last - first).max(1) as f64;
+        ((now - first) as f64 / span).clamp(0.0, 1.0) as f32
+    }
+
+    /// Effective visual preempt and fade-in after `ar_timewarp`, `ar_wobble`,
+    /// and `millhioref`.
+    fn effective_preempt_and_fade(&self, now: Time) -> (Time, Time) {
+        let base_preempt = self.chart.preempt.max(MS);
+        let base_fade = self.chart.fade_in.max(MS);
+        let rules = self.experimental;
+        if !rules.ar_timewarp && !rules.ar_wobble && !rules.millhioref {
+            return (base_preempt, base_fade);
+        }
+        let mut preempt = base_preempt as f32;
+        if rules.ar_timewarp {
+            let progress = self.map_span_progress(now);
+            let target = rules.ar_timewarp_multiplier.clamp(0.1, 4.0);
+            let factor = 1.0 + (1.0 / target - 1.0) * progress;
+            preempt *= factor;
+        }
+        if rules.ar_wobble {
+            let t_sec = now as f32 / 1e6;
+            let delta = (t_sec * rules.ar_wobble_interval).sin() * rules.ar_wobble_strength * 150.0 * MS as f32;
+            preempt += delta;
+        }
+        if rules.millhioref {
+            let mult = rules.millhioref_multiplier.max(0.1);
+            preempt /= mult;
+        }
+        let preempt = preempt.clamp(50.0 * MS as f32, 2_400.0 * MS as f32) as Time;
+        let ratio = preempt as f32 / base_preempt as f32;
+        let fade_in = (base_fade as f32 * ratio).max(MS as f32) as Time;
+        (preempt, fade_in)
+    }
+
+    /// Visual offset in osu! playfield pixels for `wobble1` / `wobble2`.
+    fn wobble_offset(&self, obj_t: Time, preempt: Time, now: Time) -> (f32, f32) {
+        let rules = self.experimental;
+        if !rules.wobble1 && !rules.wobble2 {
+            return (0.0, 0.0);
+        }
+        let approach = ((obj_t - now) as f32 / preempt.max(1) as f32).clamp(0.0, 1.0);
+        let mut dx = 0.0f32;
+        let mut dy = 0.0f32;
+        if rules.wobble1 {
+            let amp = rules.wobble_strength * approach;
+            let angle = ((obj_t - now).max(0) as f32 / 1e6) * rules.wobble_rotation_speed * std::f32::consts::TAU;
+            dx += angle.cos() * amp;
+            dy += angle.sin() * amp;
+        }
+        if rules.wobble2 {
+            let phase = approach * rules.wobble_frequency * std::f32::consts::TAU;
+            dx += phase.sin() * rules.wobble_strength * approach;
+        }
+        (dx, dy)
+    }
+
+    /// Visual size multiplier for `minimize` and `shirone`.
+    fn object_size_scale(&self, obj_t: Time, preempt: Time, now: Time) -> f32 {
+        let rules = self.experimental;
+        if !rules.minimize && !rules.shirone {
+            return 1.0;
+        }
+        let mut scale = 1.0f32;
+        if rules.minimize {
+            let progress = (1.0 - (obj_t - now) as f32 / preempt.max(1) as f32).clamp(0.0, 1.0);
+            let target = rules.minimize_multiplier.clamp(0.1, 2.0);
+            scale *= 1.0 + (target - 1.0) * progress;
+        }
+        if rules.shirone {
+            let ratio = (self.game.combo() as f32 / rules.shirone_combo.max(1) as f32).clamp(0.0, 1.0);
+            scale *= 1.0 - 0.5 * ratio;
+        }
+        scale.clamp(0.1, 2.0)
+    }
+
+    /// Approach circle scale factor (`1.0` at hit time).
+    fn approach_scale(&self, obj_t: Time, preempt: Time, now: Time) -> f32 {
+        let remaining = ((obj_t - now) as f32 / preempt.max(1) as f32).clamp(0.0, 1.0);
+        if self.experimental.approach_different {
+            let t = 1.0 - remaining;
+            let eased = approach_ease(self.experimental.approach_different_style, t);
+            let initial = self.experimental.approach_different_initial_size.max(1.0);
+            1.0 + (initial - 1.0) * (1.0 - eased)
+        } else {
+            1.0 + 3.0 * remaining
+        }
+    }
+
+    /// Whether the play is currently in an intro, outro, or explicit chart break.
+    pub fn is_in_break(&self) -> bool {
+        self.is_in_break_at(self.now)
+    }
+
+    /// Smooth background dim multiplier in `0.0..=1.0`: `1.0` during active
+    /// gameplay (full configured dim) and smoothly fading down to `0.0` during
+    /// breaks, intro, and outro when `settings.background_fade_during_breaks`
+    /// is enabled, so the background brightens during breaks.
+    pub fn break_dim_factor(&self) -> f32 {
+        if !self.settings.background_fade_during_breaks {
+            return 1.0;
+        }
+        const FADE: Time = 500 * MS;
+        let now = self.now;
+        let Some(first) = self.chart.objects.first() else {
+            return 0.0;
+        };
+        let intro_end = first.t - self.chart.preempt;
+        if now < intro_end {
+            let rem = intro_end - now;
+            return if rem >= FADE { 0.0 } else { 1.0 - rem as f32 / FADE as f32 };
+        }
+        let last_end = self.chart.objects.last().map_or(0, |o| o.end.max(o.t));
+        if now > last_end {
+            let past = now - last_end;
+            return if past >= FADE { 0.0 } else { 1.0 - past as f32 / FADE as f32 };
+        }
+        for &(s, e) in &self.chart.breaks {
+            if now >= s && now <= e {
+                let into = ((now - s) as f32 / FADE as f32).clamp(0.0, 1.0);
+                let out = ((e - now) as f32 / FADE as f32).clamp(0.0, 1.0);
+                return 1.0 - into.min(out);
+            }
+        }
+        1.0
+    }
+
+    /// Whether `now` is in an intro, outro, or explicit chart break.
+    fn is_in_break_at(&self, now: Time) -> bool {
+        let Some(first) = self.chart.objects.first() else {
+            return true;
+        };
+        let last_end = self.chart.objects.last().map_or(0, |o| o.end.max(o.t));
+        if now < first.t - self.chart.preempt || now > last_end {
+            return true;
+        }
+        self.chart.breaks.iter().any(|&(s, e)| now >= s && now <= e)
+    }
+
+    /// Whether the player is currently holding/tracking an active slider.
+    fn is_holding_slider(&self, now: Time) -> bool {
+        let objects = &self.chart.objects;
+        for (i, o) in objects.iter().enumerate().skip(self.game.first_open()) {
+            if o.t > now {
+                break;
+            }
+            if o.kind == ObjectKind::Slider && o.end >= now && self.game.is_tracking(i) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Render the Flashlight radial darkness mask over the playfield.
+    fn draw_flashlight(&mut self, batch: &mut Batch, w: f32, h: f32, base_field: &Field, frames: f32) {
+        let combo = self.game.combo();
+        let in_break = self.is_in_break_at(self.now) || self.view_paused;
+        let target_scale = if in_break {
+            2.2
+        } else if combo >= 200 {
+            0.625
+        } else if combo >= 100 {
+            0.8
+        } else {
+            1.0
+        };
+        let target_alpha = if self.view_paused {
+            0.0
+        } else if in_break {
+            0.35
+        } else {
+            1.0
+        };
+        let holding = !in_break && self.is_holding_slider(self.now);
+        let target_slider_dim = if holding { 1.0 } else { 0.0 };
+
+        let step = (0.15 * frames).min(1.0);
+        self.fl_radius_scale += (target_scale - self.fl_radius_scale) * step;
+        self.fl_dim_alpha += (target_alpha - self.fl_dim_alpha) * step;
+        self.fl_slider_dim += (target_slider_dim - self.fl_slider_dim) * step;
+
+        if self.fl_dim_alpha <= 0.004 {
+            return;
+        }
+        if self.fl_slider_dim > 0.004 {
+            let dim_a = (self.fl_slider_dim * 72.0).round().clamp(0.0, 255.0) as u8;
+            if dim_a > 0 {
+                batch.rect(0.0, 0.0, w, h, [0, 0, 0, dim_a]);
+            }
+        }
+        let inner_r = 105.0 * base_field.scale * self.fl_radius_scale;
+        let feather = 75.0 * base_field.scale * self.fl_radius_scale;
+        let cover = w.max(h) * 1.5;
+        let alpha = (self.fl_dim_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+        if self.experimental.fps {
+            let (cx, cy) = base_field.to_screen(256.0, 192.0);
+            batch.flashlight(cx, cy, cover, inner_r, feather, [0, 0, 0, alpha], 0);
+        } else if self.playback.is_some() {
+            let (cx, cy) = self.display_cursor(base_field);
+            batch.flashlight(cx, cy, cover, inner_r, feather, [0, 0, 0, alpha], 0);
+        } else {
+            batch.flashlight(0.0, 0.0, cover, inner_r, feather, [0, 0, 0, alpha], rsu_gfx::FLAG_AT_CURSOR);
+        }
     }
 
     /// The offset is a real delay; with a speed mod that much real time is
@@ -702,6 +1178,12 @@ impl Play {
         let now = self.now;
         let next = objects.partition_point(|o| o.t <= now);
         let first = objects.get(next)?;
+        if next == 0 && !self.settings.skip_intro_enabled {
+            return None;
+        }
+        if next > 0 && !self.settings.skip_breaks_enabled {
+            return None;
+        }
         let after_previous = match next.checked_sub(1) {
             Some(p) => now > objects[p].end + 1_000 * MS,
             None => true,
@@ -754,6 +1236,14 @@ impl Play {
     }
 
     pub fn queue_button(&mut self, clock: &ClockModel, t_ns: u64, button: Button, pressed: bool) {
+        let slot = button_slot(button);
+        if pressed {
+            if !self.key_held[slot] {
+                self.record_key_press(slot);
+            }
+        } else {
+            self.set_key_held(slot, false);
+        }
         let kind = if pressed { InputKind::Press(button) } else { InputKind::Release(button) };
         self.queue(Input { t: self.map_time(clock, t_ns), kind });
     }
@@ -778,8 +1268,12 @@ impl Play {
         let (lead, offset) = (self.lead_in_frames, self.offset_in_map_time() + self.map_offset);
         let speed = self.speed();
         let feedback = &mut self.feedback;
+        let hit_samples = &mut self.hit_samples;
         feedback.cues_len = 0;
         let (chart, sounds) = (&*self.chart, &self.sounds);
+        let first_obj_t = chart.objects.first().map_or(0, |o| o.t);
+        let last_obj_end = chart.objects.last().map_or(0, |o| o.end.max(o.t));
+        let span = (last_obj_end - first_obj_t).max(1) as f64;
         // A fresh closure at each use, so that `feedback` is free in between.
         let mod_break = std::cell::Cell::new(false);
         let live_mods = if self.playback.is_none() { self.mods } else { 0 };
@@ -794,6 +1288,15 @@ impl Play {
                             _ => false,
                         });
                     }
+                    if let Event::Judged { object, result, error, .. } = e {
+                        let obj_t = chart.objects.get(object as usize).map_or(first_obj_t, |o| o.t);
+                        let time_frac = ((obj_t - first_obj_t) as f64 / span).clamp(0.0, 1.0) as f32;
+                        hit_samples.push(HitSample {
+                            time_frac,
+                            error_ms: error as f32 / 1000.0,
+                            result,
+                        });
+                    }
                     feedback.on_event(chart, sounds, e)
                 }
             };
@@ -805,7 +1308,21 @@ impl Play {
             let started = std::time::Instant::now();
             // A replay knows its whole future, so there is nothing to wait for.
             while pb.next < pb.inputs.len() && pb.inputs[pb.next].t <= now {
-                self.game.push(pb.inputs[pb.next], &mut sink!());
+                let input = pb.inputs[pb.next];
+                match input.kind {
+                    InputKind::Press(b) => {
+                        let slot = button_slot(b);
+                        if !self.key_held[slot] {
+                            self.key_counts[slot] = self.key_counts[slot].saturating_add(1);
+                            self.key_held[slot] = true;
+                        }
+                    }
+                    InputKind::Release(b) => {
+                        self.key_held[button_slot(b)] = false;
+                    }
+                    _ => {}
+                }
+                self.game.push(input, &mut sink!());
                 pb.next += 1;
             }
             self.game.advance_to(target, &mut sink!());
@@ -845,8 +1362,15 @@ impl Play {
             }
             let last = self.chart.objects.last().map_or(0, |o| o.end.max(o.t));
             self.done = self.game.finished() && now > last + 1_500_000;
-            self.retry_requested |= mod_break.get() && live_mods & rsu_core::mods::PERFECT != 0;
-            self.failed |= self.game.failed().is_some() || (mod_break.get() && !self.retry_requested);
+            self.retry_requested |= (mod_break.get() || self.game.failed().is_some()) && live_mods & rsu_core::mods::PERFECT != 0;
+            self.failed |= !self.retry_requested && (self.game.failed().is_some() || mod_break.get());
+            if !self.failed && !self.retry_requested && self.live_keyframes.len() < MAX_LIVE_KEYFRAMES {
+                let game_t = self.game.time();
+                let last_kf = self.live_keyframes.last().map_or(0, |(t, _)| *t);
+                if game_t >= last_kf + LIVE_KEYFRAME_INTERVAL {
+                    self.live_keyframes.push((game_t, self.game.clone()));
+                }
+            }
         }
 
         // A broken combo sounds if it was worth something: always the first
@@ -922,6 +1446,9 @@ impl Play {
         self.feedback.effects = [None; 64];
         self.feedback.errors_len = 0;
         self.feedback.error_stats = Running::default();
+        self.feedback.sliderbreaks = 0;
+        self.hit_samples.clear();
+        self.key_held = [false; 4];
         self.draw_from = 0;
         pb.seeks += 1;
         // Completed in `update`, once the inputs up to `now` are replayed.
@@ -948,6 +1475,30 @@ impl Play {
         &self.feedback.error_stats
     }
 
+    /// All judged hit error samples recorded during this play.
+    #[allow(dead_code)]
+    pub fn hit_samples(&self) -> &[HitSample] {
+        &self.hit_samples
+    }
+
+    /// The chart's 300 hit window in milliseconds.
+    #[allow(dead_code)]
+    pub fn window_300_ms(&self) -> f32 {
+        self.chart.window_300 as f32 / 1000.0
+    }
+
+    /// The chart's 100 hit window in milliseconds.
+    #[allow(dead_code)]
+    pub fn window_100_ms(&self) -> f32 {
+        self.chart.window_100 as f32 / 1000.0
+    }
+
+    /// The chart's 50 hit window in milliseconds.
+    #[allow(dead_code)]
+    pub fn hit_window_50_ms(&self) -> f32 {
+        self.chart.window_50 as f32 / 1000.0
+    }
+
     pub fn draw(&mut self, batch: &mut Batch, skin: &Skin, w: f32, h: f32) {
         // McOsu: the shown health closes 1/4 of the gap upwards and 1/6
         // downwards per 60th of a second.
@@ -967,60 +1518,103 @@ impl Play {
                 None => crate::ui::button(batch, r, [70, 70, 80], "Skip", crate::ui::em_for(r.h * 0.5), false),
             }
         }
-        let field = Field::new(w, h);
-        let chart = &self.chart;
-        let objects = &chart.objects;
+        let base_field = Field::new(w, h);
+        // FPS mode: 2D cursor-centered camera translates the playfield so the
+        // cursor stays pinned to the playfield center while objects move around it.
+        let field = if self.experimental.fps {
+            let center = base_field.to_screen(256.0, 192.0);
+            let cursor = self.display_cursor(&base_field);
+            Field {
+                scale: base_field.scale,
+                ox: base_field.ox + (center.0 - cursor.0),
+                oy: base_field.oy + (center.1 - cursor.1),
+            }
+        } else {
+            base_field
+        };
         let now = self.now;
-        let r = from_fx(chart.radius) * field.scale;
+        let (preempt, fade_in) = self.effective_preempt_and_fade(now);
+        let objects_len = self.chart.objects.len();
+        let r = from_fx(self.chart.radius) * field.scale;
         let line = (r * 0.09).max(2.0);
         // Skin images are made for a circle of radius 64.
         let unit = r / 64.0;
-        let screen = |p: (Fx, Fx)| field.to_screen(from_fx(p.0), from_fx(p.1));
 
         // Objects stay relevant until they are over and their feedback has
         // faded. An object that outlasts later ones (a long slider) keeps
         // the window open, which only costs a few skipped iterations.
         const LINGER: Time = 600 * MS;
-        while self.draw_from < objects.len() {
-            let o = &objects[self.draw_from];
-            if o.end + chart.window_50 + LINGER >= now {
+        while self.draw_from < objects_len {
+            let o = &self.chart.objects[self.draw_from];
+            if o.end + self.chart.window_50 + LINGER >= now {
                 break;
             }
             self.draw_from += 1;
         }
         let mut end = self.draw_from;
-        while end < objects.len() && objects[end].t - chart.preempt <= now {
+        while end < objects_len && self.chart.objects[end].t - preempt <= now {
             end += 1;
         }
+        if self.experimental.mafham {
+            let live = (self.game.first_open() + self.experimental.mafham_render_livesize as usize).min(objects_len);
+            end = end.max(live);
+        }
 
-        self.draw_follow_points(batch, skin, &field, r);
+        if self.settings.draw_playfield_border {
+            self.draw_playfield_border(batch, &field);
+        }
+        if self.settings.draw_followpoints {
+            self.draw_follow_points(batch, skin, &field, r);
+        }
         let hidden = self.mods & rsu_core::mods::HIDDEN != 0;
+        let target_practice = self.mods & rsu_core::mods::TARGET != 0;
 
         // McOsu draws complete objects in descending end-time order. Keep
         // chart indices unchanged: they also identify judgement state.
-        let mut draw_order: Vec<_> = (self.draw_from..end).collect();
-        draw_order.sort_unstable_by_key(|&i| (std::cmp::Reverse(objects[i].end), std::cmp::Reverse(i)));
-        for i in draw_order {
-            let o = &objects[i];
-            let plain = ((now - (o.t - chart.preempt)) as f32 / chart.fade_in as f32).clamp(0.0, 1.0);
+        self.draw_order.clear();
+        self.draw_order.extend(self.draw_from..end);
+        let objects = &self.chart.objects;
+        self.draw_order.sort_unstable_by_key(|&i| (std::cmp::Reverse(objects[i].end), std::cmp::Reverse(i)));
+        let fast_fade = self.settings.mod_hd_slider_fast_fade;
+        for idx in 0..self.draw_order.len() {
+            let i = self.draw_order[idx];
+            let o = &self.chart.objects[i];
+            let plain = if self.experimental.mafham && now < o.t - preempt {
+                1.0
+            } else {
+                ((now - (o.t - preempt)) as f32 / fade_in as f32).clamp(0.0, 1.0)
+            };
+            let size_scale = self.object_size_scale(o.t, preempt, now);
+            let obj_r = r * size_scale;
+            let obj_line = (obj_r * 0.09).max(2.0);
+            let obj_unit = obj_r / 64.0;
+            let base_c = skin.combo_colour(o.combo_index);
+            let slider_c = if self.settings.slider_rainbow { rainbow_colour(now, i) } else { base_c };
             if o.kind == ObjectKind::Slider {
-                let mut body = if hidden { hidden_body_alpha(o, chart.preempt, chart.fade_in, now) } else { plain };
+                let mut body = if hidden { hidden_body_alpha(o, preempt, fade_in, now, fast_fade) } else { plain };
                 if !self.game.is_open(i) {
                     // Finished slider bodies linger for 293 ms, except under Hidden.
                     let t = ((now - o.end) as f32 / (293 * MS) as f32).clamp(0.0, 1.0);
                     body = if hidden { 0.0 } else { (1.0 - t) * (1.0 - t) };
                 }
                 if body > 0.0 {
-                    self.draw_slider_body(batch, skin, i, &field, r, body, skin.combo_colour(o.combo_index));
+                    self.draw_slider_body(batch, skin, i, &field, obj_r, body, slider_c);
                 }
             }
             if !self.game.is_open(i) {
                 continue;
             }
-            let alpha = if hidden { hidden_alpha(o.t, chart.preempt, now) } else { plain };
+            let alpha = if hidden { hidden_alpha(o.t, preempt, now) } else { plain };
             let a = (alpha * 255.0) as u8;
-            let c = skin.combo_colour(o.combo_index);
-            let (cx, cy) = screen((o.x, o.y));
+            let c = match o.kind {
+                ObjectKind::Slider if self.settings.slider_rainbow || self.settings.circle_rainbow => {
+                    rainbow_colour(now, i)
+                }
+                ObjectKind::Circle if self.settings.circle_rainbow => rainbow_colour(now, i),
+                _ => base_c,
+            };
+            let (wx, wy) = self.wobble_offset(o.t, preempt, now);
+            let (cx, cy) = field.to_screen(from_fx(o.x) + wx, from_fx(o.y) + wy);
 
             match o.kind {
                 ObjectKind::Spinner => {
@@ -1028,8 +1622,8 @@ impl Play {
                     continue;
                 }
                 ObjectKind::Slider => {
-                    let body = if hidden { hidden_body_alpha(o, chart.preempt, chart.fade_in, now) } else { plain };
-                    self.draw_slider(batch, skin, i, &field, r, line, body, plain, c)
+                    let body = if hidden { hidden_body_alpha(o, preempt, fade_in, now, fast_fade) } else { plain };
+                    self.draw_slider(batch, skin, i, &field, obj_r, obj_line, body, plain, slider_c)
                 }
                 ObjectKind::Circle => {}
             }
@@ -1040,48 +1634,64 @@ impl Play {
             }
             let white = [255, 255, 255, a];
             match &skin.hitcircle {
-                Some(sprite) => sprite.draw(batch, cx, cy, unit, [c[0], c[1], c[2], a]),
-                None => batch.disc(cx, cy, r, [c[0], c[1], c[2], (alpha * 220.0) as u8], 0),
+                Some(sprite) => sprite.draw(batch, cx, cy, obj_unit, [c[0], c[1], c[2], a]),
+                None => batch.disc(cx, cy, obj_r, [c[0], c[1], c[2], (alpha * 220.0) as u8], 0),
+            }
+            if target_practice && o.kind == ObjectKind::Circle && a > 0 {
+                let ring_w = (obj_r * 0.055).max(1.5);
+                let r50 = obj_r * self.experimental.target_50_percent.clamp(0.05, 1.0);
+                let r100 = obj_r * self.experimental.target_100_percent.clamp(0.05, 1.0);
+                let r300 = obj_r * self.experimental.target_300_percent.clamp(0.05, 1.0);
+                batch.ring(cx, cy, r50, ring_w, [255, 200, 80, a], 0);
+                batch.ring(cx, cy, r100, ring_w, [110, 230, 120, a], 0);
+                batch.ring(cx, cy, r300, ring_w, [90, 180, 255, a], 0);
+                batch.disc(cx, cy, (obj_r * 0.08).max(2.0), [255, 255, 255, a], 0);
             }
             let overlay = |batch: &mut Batch| match &skin.hitcircle_overlay {
-                Some(sprite) => sprite.draw(batch, cx, cy, unit, white),
+                Some(sprite) => sprite.draw(batch, cx, cy, obj_unit, white),
                 // Without a circle image of its own a skin gets our rim.
-                None if skin.hitcircle.is_none() => batch.ring(cx, cy, r, line * 1.6, [245, 245, 250, a], 0),
+                None if skin.hitcircle.is_none() => batch.ring(cx, cy, obj_r, obj_line * 1.6, [245, 245, 250, a], 0),
                 None => {}
             };
             if !skin.overlay_above_number {
                 overlay(batch);
             }
-            let mut num = StackStr::<8>::new();
-            let _ = write!(num, "{}", o.combo_number);
-            match &skin.numbers {
-                Some(digits) => {
-                    // osu! draws the numbers at four fifths of their size.
-                    let u = unit * 0.8;
-                    digits.draw(batch, cx - digits.width(num.as_str(), u) * 0.5, cy, u, white, num.as_str());
-                }
-                None => {
-                    let s = r * 0.14;
-                    let tw = text::width(s, num.as_str());
-                    text::draw(batch, cx - tw * 0.5, cy - 2.5 * s, s, white, num.as_str());
+            if self.settings.draw_numbers {
+                let num_scale = self.settings.number_scale.clamp(0.25, 2.5);
+                let mut num = StackStr::<8>::new();
+                let _ = write!(num, "{}", o.combo_number);
+                match &skin.numbers {
+                    Some(digits) => {
+                        // osu! draws the numbers at four fifths of their size.
+                        let u = obj_unit * 0.8 * num_scale;
+                        digits.draw(batch, cx - digits.width(num.as_str(), u) * 0.5, cy, u, white, num.as_str());
+                    }
+                    None => {
+                        let s = obj_r * 0.14 * num_scale;
+                        let tw = text::width(s, num.as_str());
+                        text::draw(batch, cx - tw * 0.5, cy - 2.5 * s, s, white, num.as_str());
+                    }
                 }
             }
             if skin.overlay_above_number {
                 overlay(batch);
             }
-            // Hidden leaves the approach circle only on the first object
-            // (McOsu's default).
-            if now < o.t && (!hidden || i == 0) {
-                let k = 1.0 + 3.0 * (o.t - now) as f32 / chart.preempt as f32;
+            // Hidden leaves the approach circle only on the first object when
+            // `show_approach_circle_on_first_hidden` is enabled.
+            let show_approach = self.settings.draw_approach_circles
+                && (!hidden || (i == 0 && self.settings.show_approach_circle_on_first_hidden));
+            if now < o.t && show_approach && (!self.experimental.mafham || now >= o.t - preempt) {
+                let k = self.approach_scale(o.t, preempt, now);
                 let colour = [c[0], c[1], c[2], (plain * 230.0) as u8];
                 match &skin.approach {
-                    Some(sprite) => sprite.draw(batch, cx, cy, unit * k, colour),
-                    None => batch.ring(cx, cy, r * k, line, colour, 0),
+                    Some(sprite) => sprite.draw(batch, cx, cy, obj_unit * k, colour),
+                    None => batch.ring(cx, cy, obj_r * k, obj_line, colour, 0),
                 }
             }
         }
 
         // Feedback for recent judgements.
+        let hr_scale = self.settings.hitresult_scale.clamp(0.25, 2.5);
         for e in self.feedback.effects.iter().flatten() {
             let age = now - e.t;
             if !(0..500 * MS).contains(&age) {
@@ -1093,7 +1703,11 @@ impl Play {
                 Some(HitResult::Hit100) => ("100", [110, 230, 120], skin.hit[2]),
                 Some(HitResult::Hit50) => ("50", [255, 200, 80], skin.hit[1]),
                 Some(HitResult::Miss) => ("X", [255, 70, 70], skin.hit[0]),
-                Some(HitResult::Hit300) => ("", [0, 0, 0], skin.hit[3]),
+                Some(HitResult::Hit300) => (
+                    "",
+                    [0, 0, 0],
+                    if self.settings.hitresult_draw_300s { skin.hit[3] } else { None },
+                ),
                 None => ("", [0, 0, 0], None),
             };
             // Hidden shows no burst of the hit object, only the judgement.
@@ -1116,15 +1730,22 @@ impl Play {
             if let Some(sprite) = image {
                 // Judgement images pop in slightly larger and settle.
                 let pop = 1.0 + 0.2 * (1.0 - age as f32 / (100 * MS) as f32).max(0.0);
-                sprite.draw(batch, cx, cy, unit * pop, [255, 255, 255, fade]);
+                sprite.draw(batch, cx, cy, unit * pop * hr_scale, [255, 255, 255, fade]);
             } else if !label.is_empty() {
-                let s = r * 0.16;
+                let s = r * 0.16 * hr_scale;
                 let tw = text::width(s, label);
                 text::draw(batch, cx - tw * 0.5, cy - 2.5 * s, s, [colour[0], colour[1], colour[2], fade], label);
             }
         }
 
-        self.draw_hud(batch, skin, w, h, &field);
+        if self.mods & rsu_core::mods::FLASHLIGHT != 0 {
+            self.draw_flashlight(batch, w, h, &base_field, frames);
+        }
+
+        self.draw_hud(batch, skin, w, h, &base_field);
+        if self.scrubbing_visible && self.settings.draw_scrubbing_timeline {
+            self.draw_scrubbing_timeline(batch, w, h);
+        }
     }
 
     /// The dots that lead from each object to the next one of the same
@@ -1198,32 +1819,81 @@ impl Play {
         }
     }
 
+    /// Crisp translucent frame around the 512x384 osu! playfield.
+    fn draw_playfield_border(&self, batch: &mut Batch, field: &Field) {
+        let t = (self.settings.playfield_border_size * field.scale * 0.5).max(1.0);
+        let (px, py) = (field.ox, field.oy);
+        let (pw, ph) = (512.0 * field.scale, 384.0 * field.scale);
+        let col = [255, 255, 255, 180];
+        batch.rect(px - t, py - t, pw + 2.0 * t, t, col);
+        batch.rect(px - t, py + ph, pw + 2.0 * t, t, col);
+        batch.rect(px - t, py, t, ph, col);
+        batch.rect(px + pw, py, t, ph, col);
+    }
+
     /// The body of slider `i`, drawn together with the rest of the object.
     fn draw_slider_body(&self, batch: &mut Batch, skin: &Skin, i: usize, field: &Field, r: f32, alpha: f32, c: [u8; 3]) {
         let chart = &self.chart;
-        let s = chart.slider(&chart.objects[i]);
-        let screen = |p: (Fx, Fx)| field.to_screen(from_fx(p.0), from_fx(p.1));
-        let fade = (alpha * 255.0) as u8;
-        // The track is the combo colour, unless the skin fixes it.
-        let track = skin.slider_track.unwrap_or(c);
+        let o = &chart.objects[i];
+        let s = chart.slider(o);
+        let (preempt, _) = self.effective_preempt_and_fade(self.now);
+        let (wx, wy) = self.wobble_offset(o.t, preempt, self.now);
+        let screen = |p: (Fx, Fx)| field.to_screen(from_fx(p.0) + wx, from_fx(p.1) + wy);
+        let eff_alpha = (alpha * self.settings.slider_alpha * self.settings.slider_body_alpha).clamp(0.0, 1.0);
+        let fade = (eff_alpha * 255.0).round() as u8;
+        if fade == 0 {
+            return;
+        }
+        // The track is the combo colour, unless the skin fixes it (rainbow overrides skin).
+        let track = if self.settings.slider_rainbow { c } else { skin.slider_track.unwrap_or(c) };
+        let border = if self.settings.slider_border_tint_combo { c } else { skin.slider_border };
         let path = chart.slider_path(s);
-        let progress = slider_snake_progress(chart.objects[i].t, chart.preempt, self.now);
-        let distance = (s.length as f64 * progress as f64) as i64;
-        let tip = screen(chart.position_at(s, distance));
-        let start = screen((path[0].x, path[0].y));
+        let progress = if self.settings.snaking_sliders {
+            slider_snake_progress(o.t, preempt, self.now)
+        } else {
+            1.0
+        };
+        let mut start_dist = 0i64;
+        let mut end_dist = (s.length as f64 * progress as f64) as i64;
+        if self.settings.slider_shrink && self.now > o.t && self.now < o.end {
+            let span_dur = s.span_duration.max(1);
+            let span = ((self.now - o.t) / span_dur).min(s.spans as Time - 1);
+            if span == s.spans as Time - 1 {
+                let frac = ((self.now - (o.t + span * span_dur)) as f64 / span_dur as f64).clamp(0.0, 1.0);
+                if span % 2 == 0 {
+                    start_dist = (s.length as f64 * frac) as i64;
+                    end_dist = s.length;
+                } else {
+                    start_dist = 0;
+                    end_dist = (s.length as f64 * (1.0 - frac)) as i64;
+                }
+            }
+        }
+        let start = if start_dist == 0 {
+            screen((path[0].x, path[0].y))
+        } else {
+            screen(chart.position_at(s, start_dist))
+        };
+        let tip = screen(chart.position_at(s, end_dist));
         let mut last = start;
         let pts = std::iter::once(start)
-            .chain(path.iter().skip(1).take_while(|p| p.d < distance).filter_map(|p| {
-                let to = screen((p.x, p.y));
-                if (to.0 - last.0).hypot(to.1 - last.1) >= 2.0 {
-                    last = to;
-                    Some(to)
-                } else {
-                    None
-                }
-            }))
+            .chain(
+                path.iter()
+                    .skip(1)
+                    .skip_while(|p| p.d <= start_dist)
+                    .take_while(|p| p.d < end_dist)
+                    .filter_map(|p| {
+                        let to = screen((p.x, p.y));
+                        if (to.0 - last.0).hypot(to.1 - last.1) >= 2.0 {
+                            last = to;
+                            Some(to)
+                        } else {
+                            None
+                        }
+                    }),
+            )
             .chain(std::iter::once(tip));
-        batch.slider_body(pts, r, skin.slider_border, track, fade);
+        batch.slider_body(pts, r, border, track, fade);
     }
 
     /// Ticks, repeat markers and the ball of slider `i` (the body is `draw_slider_body`).
@@ -1244,14 +1914,20 @@ impl Play {
         let o = &chart.objects[i];
         let s = chart.slider(o);
         let now = self.now;
-        let screen = |p: (Fx, Fx)| field.to_screen(from_fx(p.0), from_fx(p.1));
+        let (preempt, _) = self.effective_preempt_and_fade(now);
+        let (wx, wy) = self.wobble_offset(o.t, preempt, now);
+        let screen = |p: (Fx, Fx)| field.to_screen(from_fx(p.0) + wx, from_fx(p.1) + wy);
         let unit = r / 64.0;
         let path = chart.slider_path(s);
         // Ticks fade with the body; the reverse arrows keep the plain
         // fade-in, also under hidden (as McOsu).
-        let a = (alpha * 255.0) as u8;
-        let snake = slider_snake_progress(o.t, chart.preempt, now);
-        let arrow_start = o.t - chart.preempt + chart.preempt / 3;
+        let a = ((alpha * self.settings.slider_alpha).clamp(0.0, 1.0) * 255.0).round() as u8;
+        let snake = if self.settings.snaking_sliders {
+            slider_snake_progress(o.t, preempt, now)
+        } else {
+            1.0
+        };
+        let arrow_start = o.t - preempt + preempt / 3;
         let arrow_a = ((((now - arrow_start) as f32 / (150 * MS) as f32).clamp(0.0, 1.0)) * 255.0) as u8;
         let done = self.game.nested_done(i);
         let nested = chart.slider_nested(s);
@@ -1261,7 +1937,8 @@ impl Play {
         // As in McOsu a tick is one image at its place on the path, however
         // many passes cross it, and stays until its last pass is over. Its
         // place along a pass, measured from the head, is the key.
-        let mut seen: Vec<Time> = Vec::new();
+        let mut seen = [0 as Time; 64];
+        let mut seen_len = 0usize;
         for n in &nested[done.min(nested.len())..] {
             let (x, y) = screen((n.x, n.y));
             match n.kind {
@@ -1271,10 +1948,13 @@ impl Play {
                     if along as f32 / s.span_duration as f32 > snake {
                         continue;
                     }
-                    if seen.iter().any(|&t| (t - along).abs() <= MS) {
+                    if seen[..seen_len].iter().any(|&t| (t - along).abs() <= MS) {
                         continue;
                     }
-                    seen.push(along);
+                    if seen_len < seen.len() {
+                        seen[seen_len] = along;
+                        seen_len += 1;
+                    }
                     match &skin.score_point {
                         Some(sprite) => sprite.draw(batch, x, y, unit, [255, 255, 255, a]),
                         None => batch.disc(x, y, r * 0.13, [245, 245, 250, a], 0),
@@ -1303,13 +1983,34 @@ impl Play {
             }
         }
 
+        if self.settings.slider_draw_endcircle && s.spans == 1 && snake >= 1.0 && a > 0 {
+            let (ex, ey) = screen(chart.slider_end_position(o));
+            match &skin.hitcircle {
+                Some(sprite) => sprite.draw(batch, ex, ey, unit, [c[0], c[1], c[2], a]),
+                None => batch.disc(ex, ey, r * 0.96, [c[0], c[1], c[2], (a as f32 * 0.7) as u8], 0),
+            }
+            if let Some(sprite) = &skin.hitcircle_overlay {
+                sprite.draw(batch, ex, ey, unit, [255, 255, 255, a]);
+            }
+        }
+
         if now >= o.t {
             let (bx, by) = screen(chart.ball_at(o, now));
             let tracking = self.game.is_tracking(i);
+            let ball_tint = if self.settings.slider_ball_tint_combo {
+                [c[0], c[1], c[2], 255]
+            } else {
+                [255, 255, 255, 255]
+            };
             match &skin.slider_ball {
-                Some(sprite) => sprite.draw(batch, bx, by, unit, [255, 255, 255, 255]),
+                Some(sprite) => sprite.draw(batch, bx, by, unit, ball_tint),
                 None => {
-                    batch.disc(bx, by, r * 0.92, [c[0], c[1], c[2], 235], 0);
+                    let disc_col = if self.settings.slider_ball_tint_combo {
+                        [c[0], c[1], c[2], 235]
+                    } else {
+                        [235, 235, 240, 235]
+                    };
+                    batch.disc(bx, by, r * 0.92, disc_col, 0);
                     batch.ring(bx, by, r * 0.92, line * 1.6, [255, 255, 255, 255], 0);
                 }
             }
@@ -1352,7 +2053,7 @@ impl Play {
         batch: &mut Batch,
         skin: &Skin,
         i: usize,
-        w: f32,
+        _w: f32,
         h: f32,
         field: &Field,
         line: f32,
@@ -1360,7 +2061,7 @@ impl Play {
     ) {
         let o = &self.chart.objects[i];
         let now = self.now;
-        let (cx, cy) = (w * 0.5, field.to_screen(256.0, 192.0).1);
+        let (cx, cy) = field.to_screen(256.0, 192.0);
         let radius = 150.0 * field.scale;
         let active = now >= o.t;
         let a = (alpha * if active { 255.0 } else { 110.0 }) as u8;
@@ -1410,20 +2111,25 @@ impl Play {
     /// plain bar is drawn.
     fn draw_health_bar(&self, batch: &mut Batch, skin: &Skin, w: f32, h: f32) {
         let hp = self.hp_shown;
+        let sb_scale = (self.settings.hud_scale * self.settings.hud_scorebar_scale).clamp(0.25, 4.0);
         let bar = &skin.scorebar;
         let Some(colour) = bar.colour.filter(|s| s.visible()) else {
-            let (bx, by, bw, bh) = (16.0, 14.0, w * 0.3, (h / 60.0).max(6.0));
-            batch.rect(bx - 2.0, by - 2.0, bw + 4.0, bh + 4.0, [0, 0, 0, 140]);
+            let (bx, by, bw, bh) = (16.0, 14.0, w * 0.3 * sb_scale, (h / 60.0).max(6.0) * sb_scale);
+            if self.settings.draw_scorebar_bg {
+                batch.rect(bx - 2.0, by - 2.0, bw + 4.0, bh + 4.0, [0, 0, 0, 140]);
+            }
             let fill = if hp < 0.25 { [235, 70, 70, 255] } else { [240, 240, 245, 255] };
             batch.rect(bx, by, bw * hp, bh, fill);
             return;
         };
         // One osu! pixel of the 640x480 layout, and the size the bar's
         // images are drawn at (0.625 of a pixel per image pixel).
-        let m = (w / 640.0).min(h / 480.0);
+        let m = (w / 640.0).min(h / 480.0) * sb_scale;
         let unit = 0.625 * m;
-        if let Some(bg) = bar.bg.filter(|s| s.visible()) {
-            bg.draw_part(batch, 0.0, 0.0, unit, [255; 4], 1.0);
+        if self.settings.draw_scorebar_bg {
+            if let Some(bg) = bar.bg.filter(|s| s.visible()) {
+                bg.draw_part(batch, 0.0, 0.0, unit, [255; 4], 1.0);
+            }
         }
         // McOsu counts a file as present even when it is empty.
         let marker = bar.marker;
@@ -1451,7 +2157,229 @@ impl Play {
         }
     }
 
+    /// 4-key input overlay (`K1`, `K2`, `M1`, `M2`) on the right-middle edge.
+    fn draw_input_overlay(&self, batch: &mut Batch, w: f32, h: f32, field: &Field) {
+        let io_scale = (self.settings.hud_scale * self.settings.hud_inputoverlay_scale).clamp(0.25, 4.0);
+        let box_sz = (36.0 * field.scale * 0.5 * io_scale).max(18.0);
+        let gap = (4.0 * io_scale).max(2.0);
+        let total_h = box_sz * 4.0 + gap * 3.0;
+        let x = w - box_sz - (10.0 * io_scale).max(6.0);
+        let top = (h - total_h) * 0.5;
+        let labels = ["K1", "K2", "M1", "M2"];
+        let mut buf = StackStr::<12>::new();
+        for (slot, label) in labels.iter().enumerate() {
+            let y = top + slot as f32 * (box_sz + gap);
+            let held = self.key_held[slot];
+            let count = self.key_counts[slot];
+            let bg = if held {
+                if slot < 2 { [70, 210, 255, 225] } else { [255, 215, 70, 225] }
+            } else {
+                [20, 22, 28, 175]
+            };
+            let border = if held { [255, 255, 255, 230] } else { [210, 215, 225, 140] };
+            let b = (1.5 * io_scale).max(1.0);
+            batch.rect(x - b, y - b, box_sz + 2.0 * b, box_sz + 2.0 * b, border);
+            batch.rect(x, y, box_sz, box_sz, bg);
+            buf.clear();
+            if count > 0 {
+                let _ = write!(buf, "{count}");
+            } else {
+                let _ = write!(buf, "{label}");
+            }
+            let ts = (box_sz * 0.12).clamp(1.2, 6.0);
+            let tw = text::width(ts, buf.as_str());
+            let fg = if held { [15, 18, 24, 255] } else { [240, 240, 245, 255] };
+            text::draw(batch, x + (box_sz - tw) * 0.5, y + (box_sz - 5.0 * ts) * 0.5, ts, fg, buf.as_str());
+        }
+    }
+
+    /// Compact translucent live-statistics HUD on the top-left when any
+    /// `draw_stats_*` flag is enabled.
+    fn draw_live_stats(&self, batch: &mut Batch, s: f32, h: f32, summary: &Summary) {
+        let cfg = &self.settings;
+        let lines = usize::from(cfg.draw_stats_misses)
+            + usize::from(cfg.draw_stats_sliderbreaks)
+            + usize::from(cfg.draw_stats_bpm)
+            + usize::from(cfg.draw_stats_ar)
+            + usize::from(cfg.draw_stats_cs)
+            + usize::from(cfg.draw_stats_od)
+            + usize::from(cfg.draw_stats_hp)
+            + usize::from(cfg.draw_stats_ur)
+            + usize::from(cfg.draw_stats_pp)
+            + usize::from(cfg.draw_stats_perfectpp)
+            + usize::from(cfg.draw_stats_totalstars);
+        if lines == 0 {
+            return;
+        }
+        let ts = (s * 0.65 * cfg.hud_scale.clamp(0.25, 2.5)).max(1.5);
+        let row_h = 7.5 * ts;
+        let pad = 6.0 * (ts * 0.5).max(1.0);
+        let bx = 16.0;
+        let by = (h * 0.12).max(52.0);
+        let bw = (text::width(ts, "Stars: 00.00*") + pad * 2.0).max(96.0);
+        let bh = lines as f32 * row_h + pad * 2.0 - 2.0 * ts;
+        batch.rect(bx, by, bw, bh, [16, 18, 24, 155]);
+        batch.rect(bx, by, 2.5, bh, [110, 175, 255, 200]);
+
+        let mut y = by + pad;
+        let mut buf = StackStr::<32>::new();
+        let fg = [235, 238, 245, 245];
+        if cfg.draw_stats_misses {
+            buf.clear();
+            let _ = write!(buf, "Misses: {}", summary.miss);
+            text::draw(batch, bx + pad, y, ts, fg, buf.as_str());
+            y += row_h;
+        }
+        if cfg.draw_stats_sliderbreaks {
+            buf.clear();
+            let _ = write!(buf, "SB: {}", self.feedback.sliderbreaks);
+            text::draw(batch, bx + pad, y, ts, fg, buf.as_str());
+            y += row_h;
+        }
+        if cfg.draw_stats_bpm {
+            buf.clear();
+            if self.bpm > 0.0 {
+                let _ = write!(buf, "BPM: {:.0}", self.bpm * self.speed() as f32);
+            } else {
+                let _ = write!(buf, "BPM: --");
+            }
+            text::draw(batch, bx + pad, y, ts, fg, buf.as_str());
+            y += row_h;
+        }
+        if cfg.draw_stats_ar {
+            buf.clear();
+            let _ = write!(buf, "AR: {:.1}", self.chart.difficulty.ar);
+            text::draw(batch, bx + pad, y, ts, fg, buf.as_str());
+            y += row_h;
+        }
+        if cfg.draw_stats_cs {
+            buf.clear();
+            let _ = write!(buf, "CS: {:.1}", self.chart.difficulty.cs);
+            text::draw(batch, bx + pad, y, ts, fg, buf.as_str());
+            y += row_h;
+        }
+        if cfg.draw_stats_od {
+            buf.clear();
+            let _ = write!(buf, "OD: {:.1}", self.chart.difficulty.od);
+            text::draw(batch, bx + pad, y, ts, fg, buf.as_str());
+            y += row_h;
+        }
+        if cfg.draw_stats_hp {
+            buf.clear();
+            let _ = write!(buf, "HP: {:.1}", self.chart.difficulty.hp);
+            text::draw(batch, bx + pad, y, ts, fg, buf.as_str());
+            y += row_h;
+        }
+        if cfg.draw_stats_ur {
+            buf.clear();
+            let _ = write!(buf, "UR: {:.1}", self.feedback.error_stats.stddev() * 10.0);
+            text::draw(batch, bx + pad, y, ts, fg, buf.as_str());
+            y += row_h;
+        }
+        if cfg.draw_stats_pp {
+            let live = rsu_core::pp::Performance::compute_live(
+                &self.difficulty,
+                &self.chart,
+                summary.max_combo,
+                summary.n300,
+                summary.n100,
+                summary.n50,
+                summary.miss,
+                self.mods,
+                self.speed(),
+            );
+            buf.clear();
+            let _ = write!(buf, "PP: {:.0}", live.pp);
+            text::draw(batch, bx + pad, y, ts, fg, buf.as_str());
+            y += row_h;
+        }
+        if cfg.draw_stats_perfectpp {
+            buf.clear();
+            let _ = write!(buf, "SS: {:.0}pp", self.perfect_pp);
+            text::draw(batch, bx + pad, y, ts, fg, buf.as_str());
+            y += row_h;
+        }
+        if cfg.draw_stats_totalstars {
+            buf.clear();
+            let _ = write!(buf, "Stars: {:.2}*", self.difficulty.stars);
+            text::draw(batch, bx + pad, y, ts, fg, buf.as_str());
+        }
+    }
+
+    /// Zero-allocation interactive scrubbing timeline bar with optional strain
+    /// graph, break bands, checkpoint marker, playhead, and `mm:ss / mm:ss` label.
+    fn draw_scrubbing_timeline(&self, batch: &mut Batch, w: f32, h: f32) {
+        let r = Self::timeline_rect(w, h);
+        let end = self.end_time().max(1);
+        let radius = (r.h * 0.18).clamp(4.0, 10.0);
+        // Translucent rounded container with crisp border.
+        batch.rrect(r.x - 1.5, r.y - 1.5, r.w + 3.0, r.h + 3.0, radius + 1.0, [130, 150, 185, 175]);
+        batch.rrect(r.x, r.y, r.w, r.h, radius, [14, 16, 22, 205]);
+
+        let pad_x = 6.0;
+        let pad_y = 4.0;
+        let gx = r.x + pad_x;
+        let gy = r.y + pad_y;
+        let gw = (r.w - pad_x * 2.0).max(1.0);
+        let gh = (r.h - pad_y * 2.0).max(1.0);
+
+        // Subtle break bands from the chart.
+        for &(bs, be) in &self.chart.breaks {
+            let f0 = (bs.clamp(0, end) as f64 / end as f64) as f32;
+            let f1 = (be.clamp(0, end) as f64 / end as f64) as f32;
+            if f1 > f0 {
+                batch.rect(gx + f0 * gw, gy, (f1 - f0) * gw, gh, [95, 110, 140, 55]);
+            }
+        }
+
+        // Precomputed strain graph bars (cyan -> orange by intensity).
+        if self.settings.draw_scrubbing_timeline_strain_graph && !self.strain_bars.is_empty() {
+            let n = self.strain_bars.len() as f32;
+            let step = gw / n;
+            let bar_w = (step * 0.78).max(1.0);
+            for (i, &v) in self.strain_bars.iter().enumerate() {
+                let frac = v.clamp(0.0, 1.0);
+                let bh = (frac * gh * 0.92).max(1.5);
+                let bx = gx + i as f32 * step;
+                let by = gy + gh - bh;
+                let cr = (65.0 + (255.0 - 65.0) * frac) as u8;
+                let cg = (205.0 + (145.0 - 205.0) * frac) as u8;
+                let cb = (255.0 + (55.0 - 255.0) * frac) as u8;
+                batch.rect(bx, by, bar_w, bh, [cr, cg, cb, 185]);
+            }
+        }
+
+        // Gold vertical marker for saved practice checkpoint.
+        if let Some(cp_t) = self.checkpoint_time() {
+            let f = (cp_t.clamp(0, end) as f64 / end as f64) as f32;
+            let cx = gx + f * gw;
+            batch.rect(cx - 1.5, r.y + 2.0, 3.0, r.h - 4.0, [255, 205, 60, 240]);
+        }
+
+        // Bright white playhead marker at `self.now`.
+        let pf = (self.now.clamp(0, end) as f64 / end as f64) as f32;
+        let px = gx + pf * gw;
+        batch.rect(px - 1.5, r.y + 1.0, 3.0, r.h - 2.0, [255, 255, 255, 250]);
+
+        // `mm:ss / mm:ss` label via zero-alloc `StackStr`.
+        let clock = |t: Time| {
+            let secs = t.max(0) / 1_000_000;
+            (secs / 60, secs % 60)
+        };
+        let ((m, sec), (em, es)) = (clock(self.now.clamp(0, end)), clock(self.end_time().max(0)));
+        let mut label = StackStr::<24>::new();
+        let _ = write!(label, "{m:02}:{sec:02} / {em:02}:{es:02}");
+        let ts = (r.h * 0.06).clamp(1.6, 4.0);
+        let tw = text::width(ts, label.as_str());
+        text::draw(batch, r.x + r.w - tw - 8.0, r.y + 5.0, ts, [240, 242, 248, 240], label.as_str());
+    }
+
     fn draw_hud(&self, batch: &mut Batch, skin: &Skin, w: f32, h: f32, field: &Field) {
+        if !self.settings.draw_hud {
+            return;
+        }
+        let cfg = &self.settings;
+        let hud_scale = cfg.hud_scale.clamp(0.25, 2.5);
         let s = (h / 270.0).max(2.0).round();
         let white = [240, 240, 245, 255];
         let mut line = StackStr::<64>::new();
@@ -1470,36 +2398,62 @@ impl Play {
                 y + 7.0 * s * k
             }
         };
-        self.draw_health_bar(batch, skin, w, h);
-        let _ = write!(line, "{:08}", summary.score);
-        let below = right(batch, 14.0, 1.0, line.as_str());
-        line.clear();
-        let _ = write!(line, "{:.2}%", summary.accuracy() * 100.0);
-        right(batch, below, 0.75, line.as_str());
-        let (accuracy_x, accuracy_h) = match &skin.score {
-            Some(digits) => (w - 16.0 - digits.width(line.as_str(), unit * 0.75), digits.height(unit * 0.75)),
-            None => (w - 16.0 - text::width(s * 0.75, line.as_str()), 7.0 * s * 0.75),
-        };
-        let radius = 10.5 * field.scale;
-        let (x, y) = (accuracy_x - radius - 20.0, (below + accuracy_h * 0.5).max(below + radius));
-        let end = self.chart.objects.last().map_or(0, |o| o.end.max(o.t));
-        batch.sector(x, y, radius, map_progress(self.now, end), [242, 242, 242, 170]);
-        match skin.circular_metre {
-            Some(sprite) if sprite.w > 0.0 => sprite.draw(batch, x, y, radius * 2.0 / sprite.w * 1.3, [255; 4]),
-            None => batch.ring(x, y, radius * 1.15, (field.scale * 1.2).max(1.0), [242, 242, 242, 200], 0),
-            _ => {}
+        if cfg.draw_scorebar {
+            self.draw_health_bar(batch, skin, w, h);
         }
-        line.clear();
-        let _ = write!(line, "{}X", self.game.combo());
+        let score_scale = (hud_scale * cfg.hud_score_scale).clamp(0.25, 4.0);
+        let below = if cfg.draw_score {
+            let _ = write!(line, "{:08}", summary.score);
+            right(batch, 14.0, score_scale, line.as_str())
+        } else {
+            14.0
+        };
+        let acc_scale = (hud_scale * cfg.hud_accuracy_scale).clamp(0.25, 4.0);
+        let (accuracy_x, accuracy_h) = if cfg.draw_accuracy {
+            line.clear();
+            let _ = write!(line, "{:.2}%", summary.accuracy() * 100.0);
+            right(batch, below, 0.75 * acc_scale, line.as_str());
+            match &skin.score {
+                Some(digits) => {
+                    let u = unit * 0.75 * acc_scale;
+                    (w - 16.0 - digits.width(line.as_str(), u), digits.height(u))
+                }
+                None => (w - 16.0 - text::width(s * 0.75 * acc_scale, line.as_str()), 7.0 * s * 0.75 * acc_scale),
+            }
+        } else {
+            (w - 16.0, 0.0)
+        };
+        if cfg.draw_progressbar {
+            let pb_scale = (hud_scale * cfg.hud_progressbar_scale).clamp(0.25, 4.0);
+            let radius = 10.5 * field.scale * pb_scale;
+            let (x, y) = (accuracy_x - radius - 20.0, (below + accuracy_h * 0.5).max(below + radius));
+            let end = self.chart.objects.last().map_or(0, |o| o.end.max(o.t));
+            batch.sector(x, y, radius, map_progress(self.now, end), [242, 242, 242, 170]);
+            match skin.circular_metre {
+                Some(sprite) if sprite.w > 0.0 => sprite.draw(batch, x, y, radius * 2.0 / sprite.w * 1.3, [255; 4]),
+                None => batch.ring(x, y, radius * 1.15, (field.scale * 1.2 * pb_scale).max(1.0), [242, 242, 242, 200], 0),
+                _ => {}
+            }
+        }
+        let combo_scale = (hud_scale * cfg.hud_combo_scale).clamp(0.25, 4.0);
         // The combo sits in the bottom left corner; what else is shown
         // there goes above it, however tall the skin makes it.
-        let (combo_end, combo_h) = match &skin.score {
-            Some(digits) => {
-                let u = unit * 1.3;
-                digits.draw(batch, 16.0, h - 16.0 - digits.height(u) * 0.5, u, [255; 4], line.as_str());
-                (16.0 + digits.width(line.as_str(), u), digits.height(u))
+        let (combo_end, combo_h) = if cfg.draw_combo {
+            line.clear();
+            let _ = write!(line, "{}X", self.game.combo());
+            match &skin.score {
+                Some(digits) => {
+                    let u = unit * 1.3 * combo_scale;
+                    digits.draw(batch, 16.0, h - 16.0 - digits.height(u) * 0.5, u, [255; 4], line.as_str());
+                    (16.0 + digits.width(line.as_str(), u), digits.height(u))
+                }
+                None => {
+                    let cs = s * 1.5 * combo_scale;
+                    (text::draw(batch, 16.0, h - 16.0 - 5.0 * cs, cs, white, line.as_str()), 5.0 * cs)
+                }
             }
-            None => (text::draw(batch, 16.0, h - 16.0 - 5.0 * s * 1.5, s * 1.5, white, line.as_str()), 5.0 * s * 1.5),
+        } else {
+            (16.0, 0.0)
         };
         if self.mods != 0 && self.playback.is_none() {
             let mut name = StackStr::<24>::new();
@@ -1569,25 +2523,80 @@ impl Play {
             text::draw(batch, (w - tw) * 0.5, h - 60.0 - 5.0 * s, s, [255, 200, 80, 255], line.as_str());
         }
 
+        if cfg.draw_inputoverlay {
+            self.draw_input_overlay(batch, w, h, field);
+        }
+        self.draw_live_stats(batch, s, h, &summary);
 
         // Hit error bar: the three windows as zones, recent hits as ticks.
-        let (cx, y) = (w * 0.5, h - 22.0);
-        let px_per_us = field.scale * 384.0 * 0.45 / self.chart.window_50 as f32 * 0.5;
-        for (window, colour) in [
-            (self.chart.window_50, [200, 160, 60, 110]),
-            (self.chart.window_100, [90, 200, 110, 130]),
-            (self.chart.window_300, [90, 170, 255, 160]),
-        ] {
-            let half = window as f32 * px_per_us;
-            batch.rect(cx - half, y - 2.0, half * 2.0, 4.0, colour);
-        }
-        batch.rect(cx - 1.0, y - 9.0, 2.0, 18.0, white);
-        let n = self.feedback.errors_len;
-        for (i, e) in self.feedback.errors[..n].iter().enumerate() {
-            let a = (50 + 205 * (i + 1) / n) as u8;
-            batch.rect(cx + e * 1000.0 * px_per_us - 1.0, y - 7.0, 2.0, 14.0, [255, 255, 255, a]);
+        if cfg.draw_hiterrorbar {
+            let bar_scale = (hud_scale * cfg.hud_hiterrorbar_scale).clamp(0.25, 4.0);
+            let (cx, y) = (w * 0.5, h - 22.0 * bar_scale.min(1.5));
+            let px_per_us = field.scale * 384.0 * 0.45 * bar_scale / self.chart.window_50.max(1) as f32 * 0.5;
+            let bar_h = 4.0 * bar_scale;
+            if cfg.hiterrorbar_show_miss_window {
+                let miss_half = (rsu_core::chart::HITTABLE_RANGE as f32 * px_per_us).min(w * 0.45);
+                batch.rect(cx - miss_half, y - bar_h * 0.5, miss_half * 2.0, bar_h, [160, 40, 40, 120]);
+            }
+            for (window, colour) in [
+                (self.chart.window_50, [200, 160, 60, 110]),
+                (self.chart.window_100, [90, 200, 110, 130]),
+                (self.chart.window_300, [90, 170, 255, 160]),
+            ] {
+                let half = window as f32 * px_per_us;
+                batch.rect(cx - half, y - bar_h * 0.5, half * 2.0, bar_h, colour);
+            }
+            let tick_w = (2.0 * bar_scale).max(1.0);
+            batch.rect(cx - tick_w * 0.5, y - 9.0 * bar_scale, tick_w, 18.0 * bar_scale, white);
+            let n = self.feedback.errors_len;
+            for (i, e) in self.feedback.errors[..n].iter().enumerate() {
+                let a = (50 + 205 * (i + 1) / n) as u8;
+                batch.rect(
+                    cx + e * 1000.0 * px_per_us - tick_w * 0.5,
+                    y - 7.0 * bar_scale,
+                    tick_w,
+                    14.0 * bar_scale,
+                    [255, 255, 255, a],
+                );
+            }
+            if cfg.draw_hiterrorbar_ur {
+                line.clear();
+                let ur = self.feedback.error_stats.stddev() * 10.0;
+                let _ = write!(line, "UR: {:.1}", ur);
+                let ur_s = (s * 0.65 * bar_scale).max(1.5);
+                let tw = text::width(ur_s, line.as_str());
+                text::draw(batch, cx - tw * 0.5, y - 12.0 * bar_scale - 6.0 * ur_s, ur_s, white, line.as_str());
+            }
         }
     }
+}
+
+/// Map a gameplay button to its input overlay slot (`0=K1, 1=K2, 2=M1, 3=M2`).
+fn button_slot(button: Button) -> usize {
+    match button {
+        Button::K1 => 0,
+        Button::K2 => 1,
+        Button::M1 => 2,
+        Button::M2 => 3,
+    }
+}
+
+/// Smooth HSV hue cycling for `circle_rainbow` and `slider_rainbow`.
+fn rainbow_colour(now: Time, index: usize) -> [u8; 3] {
+    let h = ((now as f32 / 1e6) * 0.45 + index as f32 * 0.13).rem_euclid(1.0) * 6.0;
+    let s = 0.85f32;
+    let c = s;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let m = 1.0 - c;
+    let (r, g, b) = match h as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [((r + m) * 255.0) as u8, ((g + m) * 255.0) as u8, ((b + m) * 255.0) as u8]
 }
 
 fn map_progress(now: Time, end: Time) -> f32 {
@@ -1597,6 +2606,25 @@ fn map_progress(now: Time, end: Time) -> f32 {
 // McOsu snakes linearly over the first third of the approach time.
 fn slider_snake_progress(start: Time, preempt: Time, now: Time) -> f32 {
     (((now - (start - preempt)) as f64 * 3.0 / preempt.max(1) as f64) as f32).clamp(0.0, 1.0)
+}
+
+/// Easing curve for McOsu's `Approach Different` experimental mod.
+/// Maps approach progress `t` in `[0, 1]` (`0` at spawn, `1` at hit time) to `[0, 1]`.
+fn approach_ease(style: rsu_core::ApproachStyle, t: f32) -> f32 {
+    use rsu_core::ApproachStyle;
+    let t = t.clamp(0.0, 1.0);
+    match style {
+        ApproachStyle::Linear => t,
+        ApproachStyle::Gravity => 1.0 - (t * std::f32::consts::FRAC_PI_2).cos(),
+        ApproachStyle::InOut1 => t * t * (3.0 - 2.0 * t),
+        ApproachStyle::InOut2 => t * t * t * (t * (t * 6.0 - 15.0) + 10.0),
+        ApproachStyle::Accelerate1 => t.powf(1.5),
+        ApproachStyle::Accelerate2 => t * t,
+        ApproachStyle::Accelerate3 => t * t * t,
+        ApproachStyle::Decelerate1 => 1.0 - (1.0 - t).powf(1.5),
+        ApproachStyle::Decelerate2 => 1.0 - (1.0 - t) * (1.0 - t),
+        ApproachStyle::Decelerate3 => 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t),
+    }
 }
 
 /// A circle (or slider head) under hidden, as McOsu's defaults have it:
@@ -1613,8 +2641,12 @@ fn hidden_alpha(t: Time, preempt: Time, now: Time) -> f32 {
 }
 
 /// A slider body under hidden: the plain fade-in, then out (quadratic)
-/// from the end of the fade-in to the slider's end.
-fn hidden_body_alpha(o: &rsu_core::HitObject, preempt: Time, fade_in: Time, now: Time) -> f32 {
+/// from the end of the fade-in to the slider's end, or fast-fade matching
+/// hitcircles when `fast_fade` is enabled.
+fn hidden_body_alpha(o: &rsu_core::HitObject, preempt: Time, fade_in: Time, now: Time, fast_fade: bool) -> f32 {
+    if fast_fade {
+        return hidden_alpha(o.t, preempt, now);
+    }
     let start = o.t.min(o.t - preempt + fade_in);
     if now < start {
         return ((now - (o.t - preempt)) as f32 / fade_in.max(1) as f32).clamp(0.0, 1.0);
@@ -1819,6 +2851,7 @@ mod tests {
             cues_len: 0,
             planned: [(u32::MAX, 0, false); 64],
             planned_next: 0,
+            sliderbreaks: 0,
         }
     }
 
@@ -1826,7 +2859,7 @@ mod tests {
     fn practice_hud_shows_not_saved_before_long_modifier_list() {
         for (w, h) in [(800.0, 600.0), (1920.0, 1080.0)] {
             let mut play = Play::new(chart(), String::new(), [0; 16], 0, 0, 0, MapSounds::default(), None);
-            play.practice = PracticeDifficulty { cs: Some(12.5), ar: Some(12.5), od: Some(12.5), hp: Some(12.5), ar_lock: true, od_lock: true, flip_left_right: true, flip_up_down: true, fading_cursor: true, no_spinners: true, no_50s: false };
+            play.practice = PracticeDifficulty { cs: Some(12.5), ar: Some(12.5), od: Some(12.5), hp: Some(12.5), ar_lock: true, od_lock: true, flip_left_right: true, flip_up_down: true, fading_cursor: true, no_spinners: true, no_50s: false, ..Default::default() };
             let mut actual = vec![std::mem::MaybeUninit::<rsu_gfx::Inst>::uninit(); 8192];
             let mut batch = unsafe { Batch::over(actual.as_mut_ptr().cast(), actual.len()) };
             play.draw_hud(&mut batch, &Skin::default(), w, h, &Field::new(w, h));
@@ -2412,5 +3445,559 @@ mod tests {
         let pb = Playback::new(&chart, 0, vec![Input { t: 0, kind: InputKind::Press(Button::K1) }], 600_000_000, None);
         // 200k objects are ~9.6 MB per snapshot: 64 MB allows six.
         assert!(pb.keyframe_count() <= 7, "{}", pb.keyframe_count());
+    }
+
+    #[test]
+    fn flashlight_emits_mask_and_adapts_to_combo_and_breaks() {
+        let mut b = ChartBuilder::new(Difficulty { cs: 4.0, od: 8.0, ar: 9.0, hp: 5.0 });
+        b.breaks(&[(3_000, 6_000)]);
+        b.circle(2_000 * MS, to_fx(200.0), to_fx(150.0));
+        b.circle(8_000 * MS, to_fx(200.0), to_fx(150.0));
+        let c = Arc::new(b.build());
+        let mut play = Play::new(c, String::new(), [0; 16], 1_500_000, 0, rsu_core::mods::FLASHLIGHT, MapSounds::default(), None);
+        play.now = 1_900 * MS;
+        let mut storage = vec![std::mem::MaybeUninit::<rsu_gfx::Inst>::uninit(); 16384];
+        let mut batch = unsafe { Batch::over(storage.as_mut_ptr().cast(), storage.len()) };
+        play.draw(&mut batch, &Skin::default(), 640.0, 480.0);
+        let items = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<rsu_gfx::Inst>(), batch.len()) };
+        let fl_active = items.iter().find(|v| (v.kind & 255) == rsu_gfx::KIND_FLASHLIGHT).expect("flashlight inst");
+        assert_eq!(fl_active.kind, rsu_gfx::KIND_FLASHLIGHT | rsu_gfx::FLAG_AT_CURSOR);
+        let active_r = fl_active.p0;
+        let active_alpha = fl_active.color[3];
+
+        // During break: radius expands and darkness fades out.
+        play.now = 4_500 * MS;
+        for _ in 0..40 {
+            play.hp_moved = None;
+            let mut batch = unsafe { Batch::over(storage.as_mut_ptr().cast(), storage.len()) };
+            play.draw(&mut batch, &Skin::default(), 640.0, 480.0);
+        }
+        play.hp_moved = None;
+        let mut batch = unsafe { Batch::over(storage.as_mut_ptr().cast(), storage.len()) };
+        play.draw(&mut batch, &Skin::default(), 640.0, 480.0);
+        let items = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<rsu_gfx::Inst>(), batch.len()) };
+        let fl_break = items.iter().find(|v| (v.kind & 255) == rsu_gfx::KIND_FLASHLIGHT).expect("break flashlight");
+        assert!(fl_break.p0 > active_r, "break radius {} should exceed active {}", fl_break.p0, active_r);
+        assert!(fl_break.color[3] < active_alpha, "break alpha {} should be lower than active {}", fl_break.color[3], active_alpha);
+    }
+
+    #[test]
+    fn target_practice_draws_concentric_rings_in_circles() {
+        let mut b = ChartBuilder::new(Difficulty { cs: 4.0, od: 8.0, ar: 9.0, hp: 5.0 });
+        b.circle(2_000 * MS, to_fx(256.0), to_fx(192.0));
+        let c = Arc::new(b.build());
+        let mut play = Play::new(c, String::new(), [0; 16], 1_500_000, 0, rsu_core::mods::TARGET, MapSounds::default(), None);
+        play.now = 1_900 * MS;
+        let mut storage = vec![std::mem::MaybeUninit::<rsu_gfx::Inst>::uninit(); 16384];
+        let mut batch = unsafe { Batch::over(storage.as_mut_ptr().cast(), storage.len()) };
+        play.draw(&mut batch, &Skin::default(), 640.0, 480.0);
+        let items = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<rsu_gfx::Inst>(), batch.len()) };
+        let r = from_fx(play.chart.radius);
+        let rules = play.experimental();
+        for pct in [rules.target_50_percent, rules.target_100_percent, rules.target_300_percent] {
+            let expected = r * pct;
+            assert!(
+                items.iter().any(|v| v.kind == rsu_gfx::KIND_RING && (v.half[0] - expected).abs() < 0.25),
+                "expected target ring at radius {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn experimental_timing_wobble_size_approach_mafham_and_fps() {
+        let mut b = ChartBuilder::new(Difficulty { cs: 4.0, od: 8.0, ar: 9.0, hp: 5.0 });
+        for i in 0..10i64 {
+            b.circle((2_000 + i * 2_000) * MS, to_fx(200.0), to_fx(150.0));
+        }
+        let c = Arc::new(b.build());
+        let mut play = Play::new(c, String::new(), [0; 16], 1_500_000, 0, 0, MapSounds::default(), None);
+
+        // Timewarp ramps smoothly from 1.0 to target multiplier.
+        let mut rules = rsu_core::ExperimentalRules::default();
+        rules.timewarp = true;
+        rules.timewarp_multiplier = 2.0;
+        play.set_experimental(rules);
+        assert!((play.dynamic_speed_multiplier(2_000 * MS) - 1.0).abs() < 1e-6);
+        assert!((play.dynamic_speed_multiplier(11_000 * MS) - 1.5).abs() < 1e-6);
+        assert!((play.dynamic_speed_multiplier(20_000 * MS) - 2.0).abs() < 1e-6);
+
+        // AR Timewarp compresses effective preempt.
+        rules.ar_timewarp = true;
+        rules.ar_timewarp_multiplier = 2.0;
+        play.set_experimental(rules);
+        let (p_start, _) = play.effective_preempt_and_fade(2_000 * MS);
+        let (p_end, _) = play.effective_preempt_and_fade(20_000 * MS);
+        assert!(p_end < p_start, "ar_timewarp should reduce preempt: start={p_start}, end={p_end}");
+
+        // Wobble 1 & 2 converge to zero at hit time.
+        rules = rsu_core::ExperimentalRules::default();
+        rules.wobble1 = true;
+        rules.wobble2 = true;
+        play.set_experimental(rules);
+        let (wx0, wy0) = play.wobble_offset(2_000 * MS, 600 * MS, 1_700 * MS);
+        assert!(wx0.hypot(wy0) > 1.0);
+        let (wx1, wy1) = play.wobble_offset(2_000 * MS, 600 * MS, 2_000 * MS);
+        assert_eq!((wx1, wy1), (0.0, 0.0));
+
+        // Minimize shrinks object size as it approaches hit time.
+        rules = rsu_core::ExperimentalRules::default();
+        rules.minimize = true;
+        rules.minimize_multiplier = 0.5;
+        play.set_experimental(rules);
+        assert!((play.object_size_scale(2_000 * MS, 600 * MS, 1_400 * MS) - 1.0).abs() < 1e-4);
+        assert!((play.object_size_scale(2_000 * MS, 600 * MS, 2_000 * MS) - 0.5).abs() < 1e-4);
+
+        // Approach Different eases every style cleanly from 0 to 1.
+        for style in rsu_core::ApproachStyle::ALL {
+            assert!(approach_ease(style, 0.0).abs() < 1e-5, "{style:?} at 0");
+            assert!((approach_ease(style, 1.0) - 1.0).abs() < 1e-5, "{style:?} at 1");
+            let mid = approach_ease(style, 0.5);
+            assert!(mid > 0.0 && mid < 1.0, "{style:?} mid={mid}");
+        }
+
+        // Mafham renders upcoming mafham_render_livesize objects regardless of preempt.
+        rules = rsu_core::ExperimentalRules::default();
+        rules.mafham = true;
+        rules.mafham_render_livesize = 5;
+        play.set_experimental(rules);
+        play.now = 0;
+        let mut storage = vec![std::mem::MaybeUninit::<rsu_gfx::Inst>::uninit(); 16384];
+        let mut batch = unsafe { Batch::over(storage.as_mut_ptr().cast(), storage.len()) };
+        play.draw(&mut batch, &Skin::default(), 640.0, 480.0);
+        let items = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<rsu_gfx::Inst>(), batch.len()) };
+        let r = from_fx(play.chart.radius);
+        let discs = items.iter().filter(|v| v.kind == rsu_gfx::KIND_DISC && (v.half[0] - r).abs() < 0.1).count();
+        assert_eq!(discs, 5, "mafham must draw 5 upcoming circles");
+
+        // Fading Cursor respects experimental.fading_cursor_combo and pause.
+        rules = rsu_core::ExperimentalRules::default();
+        rules.fading_cursor = true;
+        rules.fading_cursor_combo = 25;
+        play.set_experimental(rules);
+        assert_eq!(play.fading_cursor_opacity(false), 1.0);
+        assert_eq!(play.fading_cursor_opacity(true), 1.0);
+
+        // FPS camera shifts objects by (playfield_center - cursor_pos).
+        rules = rsu_core::ExperimentalRules::default();
+        rules.fps = true;
+        play.set_experimental(rules);
+        play.game.push(Input { t: 1_800 * MS, kind: InputKind::Move { x: to_fx(100.0), y: to_fx(100.0) } }, &mut |_| {});
+        play.now = 1_900 * MS;
+        let mut batch = unsafe { Batch::over(storage.as_mut_ptr().cast(), storage.len()) };
+        play.draw(&mut batch, &Skin::default(), 640.0, 480.0);
+        let items = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<rsu_gfx::Inst>(), batch.len()) };
+        let base_field = Field::new(640.0, 480.0);
+        let expected = base_field.to_screen(200.0 + (256.0 - 100.0), 150.0 + (192.0 - 100.0));
+        assert!(
+            items.iter().any(|v| v.kind == rsu_gfx::KIND_DISC
+                && (v.center[0] - expected.0).abs() < 0.5
+                && (v.center[1] - expected.1).abs() < 0.5),
+            "FPS mode should shift object to {expected:?}"
+        );
+    }
+
+    #[test]
+    fn skip_intro_and_breaks_settings_gate_skip_target() {
+        let mut b = ChartBuilder::new(Difficulty { cs: 4.0, od: 8.0, ar: 9.0, hp: 5.0 });
+        b.circle(10_000 * MS, to_fx(100.0), to_fx(100.0));
+        b.circle(11_000 * MS, to_fx(100.0), to_fx(100.0));
+        b.circle(30_000 * MS, to_fx(100.0), to_fx(100.0));
+        let mut p = Play::new(Arc::new(b.build()), String::new(), [0; 16], 1_500_000, 0, 0, MapSounds::default(), None);
+
+        // Both enabled by default.
+        p.now = 0;
+        assert_eq!(p.skip_target(), Some(7_500 * MS));
+        p.now = 12_500 * MS;
+        assert_eq!(p.skip_target(), Some(27_500 * MS));
+
+        // Disable intro skip only.
+        let mut s = p.settings;
+        s.skip_intro_enabled = false;
+        p.set_settings(s);
+        p.now = 0;
+        assert_eq!(p.skip_target(), None, "intro skip disabled");
+        p.now = 12_500 * MS;
+        assert_eq!(p.skip_target(), Some(27_500 * MS), "break skip still enabled");
+
+        // Disable break skip only.
+        s.skip_intro_enabled = true;
+        s.skip_breaks_enabled = false;
+        p.set_settings(s);
+        p.now = 0;
+        assert_eq!(p.skip_target(), Some(7_500 * MS), "intro skip re-enabled");
+        p.now = 12_500 * MS;
+        assert_eq!(p.skip_target(), None, "break skip disabled");
+    }
+
+    #[test]
+    fn draw_hud_false_hides_all_hud_elements() {
+        let mut p = Play::new(chart(), String::new(), [0; 16], 0, 0, 0, MapSounds::default(), None);
+        let mut s = p.settings;
+        s.draw_hud = false;
+        s.draw_inputoverlay = true;
+        s.draw_stats_misses = true;
+        s.draw_hiterrorbar_ur = true;
+        p.set_settings(s);
+
+        let mut storage = vec![std::mem::MaybeUninit::<rsu_gfx::Inst>::uninit(); 4096];
+        let mut batch = unsafe { Batch::over(storage.as_mut_ptr().cast(), storage.len()) };
+        p.draw_hud(&mut batch, &Skin::default(), 1280.0, 720.0, &Field::new(1280.0, 720.0));
+        assert_eq!(batch.len(), 0, "draw_hud=false must suppress all HUD instances");
+    }
+
+    #[test]
+    fn playfield_border_draws_four_frame_bars_when_enabled() {
+        let mut b = ChartBuilder::new(Difficulty { cs: 4.0, od: 8.0, ar: 9.0, hp: 5.0 });
+        b.circle(50_000 * MS, to_fx(256.0), to_fx(192.0));
+        let mut p = Play::new(Arc::new(b.build()), String::new(), [0; 16], 0, 0, 0, MapSounds::default(), None);
+        p.now = 0;
+        let mut s = p.settings;
+        s.draw_hud = false;
+        s.draw_playfield_border = false;
+        p.set_settings(s);
+
+        let mut storage = vec![std::mem::MaybeUninit::<rsu_gfx::Inst>::uninit(); 4096];
+        let mut batch = unsafe { Batch::over(storage.as_mut_ptr().cast(), storage.len()) };
+        p.draw(&mut batch, &Skin::default(), 1280.0, 720.0);
+        let without = batch.len();
+
+        s.draw_playfield_border = true;
+        s.playfield_border_size = 6.0;
+        p.set_settings(s);
+        let mut batch = unsafe { Batch::over(storage.as_mut_ptr().cast(), storage.len()) };
+        p.draw(&mut batch, &Skin::default(), 1280.0, 720.0);
+        assert_eq!(batch.len(), without + 4, "playfield border must add 4 frame rects");
+    }
+
+    #[test]
+    fn input_overlay_tracks_counts_and_renders_boxes() {
+        let mut p = Play::new(chart(), String::new(), [0; 16], 0, 0, 0, MapSounds::default(), None);
+        let c = clock();
+        p.queue_button(&c, 100_000_000, Button::K1, true);
+        p.queue_button(&c, 110_000_000, Button::K1, true); // duplicate while held does not double-count
+        p.queue_button(&c, 120_000_000, Button::K1, false);
+        p.queue_button(&c, 130_000_000, Button::K1, true);
+        p.record_key_press(2); // M1
+        p.set_key_held(2, false);
+        assert_eq!(p.key_counts, [2, 0, 1, 0]);
+        assert_eq!(p.key_held, [true, false, false, false]);
+
+        let mut s = p.settings;
+        s.draw_score = false;
+        s.draw_combo = false;
+        s.draw_accuracy = false;
+        s.draw_progressbar = false;
+        s.draw_hiterrorbar = false;
+        s.draw_scorebar = false;
+        s.draw_inputoverlay = true;
+        p.set_settings(s);
+
+        let mut storage = vec![std::mem::MaybeUninit::<rsu_gfx::Inst>::uninit(); 4096];
+        let mut batch = unsafe { Batch::over(storage.as_mut_ptr().cast(), storage.len()) };
+        p.draw_hud(&mut batch, &Skin::default(), 1280.0, 720.0, &Field::new(1280.0, 720.0));
+        let items = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<rsu_gfx::Inst>(), batch.len()) };
+        assert!(items.iter().any(|v| v.kind == rsu_gfx::KIND_RECT && v.color == [70, 210, 255, 225]),
+            "held K1 box must highlight in cyan");
+    }
+
+    #[test]
+    fn hitresult_draw_300s_false_skips_hit300_sprite() {
+        let mut b = ChartBuilder::new(Difficulty { cs: 4.0, od: 8.0, ar: 9.0, hp: 5.0 });
+        b.circle(50_000 * MS, to_fx(256.0), to_fx(192.0));
+        let mut p = Play::new(Arc::new(b.build()), String::new(), [0; 16], 0, 0, 0, MapSounds::default(), None);
+        p.now = 1_100 * MS;
+        p.feedback.effect((to_fx(256.0), to_fx(192.0)), Some(HitResult::Hit300), 1_000 * MS);
+
+        let mut skin = Skin::default();
+        skin.hit[3] = Some(crate::skin::Sprite { uv: [0, 0, 100, 100], w: 64.0, h: 64.0, page: rsu_gfx::PAGE_ATLAS });
+
+        let mut s = p.settings;
+        s.draw_hud = false;
+        s.hitresult_draw_300s = true;
+        p.set_settings(s);
+        let mut storage = vec![std::mem::MaybeUninit::<rsu_gfx::Inst>::uninit(); 4096];
+        let mut batch = unsafe { Batch::over(storage.as_mut_ptr().cast(), storage.len()) };
+        p.draw(&mut batch, &skin, 640.0, 480.0);
+        let items = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<rsu_gfx::Inst>(), batch.len()) };
+        let sprites_on = items.iter().filter(|v| v.kind == rsu_gfx::KIND_SPRITE).count();
+        assert_eq!(sprites_on, 1, "hit300 sprite should render when hitresult_draw_300s=true");
+
+        s.hitresult_draw_300s = false;
+        p.set_settings(s);
+        let mut batch = unsafe { Batch::over(storage.as_mut_ptr().cast(), storage.len()) };
+        p.draw(&mut batch, &skin, 640.0, 480.0);
+        let items = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<rsu_gfx::Inst>(), batch.len()) };
+        let sprites_off = items.iter().filter(|v| v.kind == rsu_gfx::KIND_SPRITE).count();
+        assert_eq!(sprites_off, 0, "hit300 sprite must be skipped when hitresult_draw_300s=false");
+    }
+
+    #[test]
+    fn break_dim_factor_fades_smoothly_during_breaks() {
+        let mut b = ChartBuilder::new(Difficulty { cs: 4.0, od: 8.0, ar: 9.0, hp: 5.0 });
+        b.breaks(&[(3_000, 6_000)]);
+        b.circle(2_000 * MS, to_fx(200.0), to_fx(150.0));
+        b.circle(8_000 * MS, to_fx(200.0), to_fx(150.0));
+        let mut p = Play::new(Arc::new(b.build()), String::new(), [0; 16], 1_500_000, 0, 0, MapSounds::default(), None);
+
+        // Active gameplay: full dim (1.0), not in break.
+        p.now = 2_000 * MS;
+        assert!(!p.is_in_break());
+        assert_eq!(p.break_dim_factor(), 1.0);
+
+        // Ramp into break (250 ms after 3000 ms): half dim.
+        p.now = 3_250 * MS;
+        assert!(p.is_in_break());
+        assert!((p.break_dim_factor() - 0.5).abs() < 1e-4);
+
+        // Deep inside break: 0.0 (fully brightened).
+        p.now = 4_500 * MS;
+        assert!(p.is_in_break());
+        assert_eq!(p.break_dim_factor(), 0.0);
+
+        // Ramp out of break (250 ms before 6000 ms): half dim.
+        p.now = 5_750 * MS;
+        assert!(p.is_in_break());
+        assert!((p.break_dim_factor() - 0.5).abs() < 1e-4);
+
+        // Disabled setting: always 1.0 even during break.
+        let mut s = p.settings;
+        s.background_fade_during_breaks = false;
+        p.set_settings(s);
+        p.now = 4_500 * MS;
+        assert_eq!(p.break_dim_factor(), 1.0);
+    }
+
+    #[test]
+    fn hit_samples_record_bounded_time_frac_and_accurate_error_ms() {
+        let mut b = ChartBuilder::new(Difficulty { cs: 4.0, od: 8.0, ar: 9.0, hp: 5.0 });
+        b.circle(1_000 * MS, to_fx(200.0), to_fx(150.0));
+        b.circle(2_000 * MS, to_fx(200.0), to_fx(150.0));
+        b.circle(3_000 * MS, to_fx(200.0), to_fx(150.0));
+        let mut p = Play::new(Arc::new(b.build()), String::new(), [0; 16], 0, 0, 0, MapSounds::default(), None);
+
+        assert!(p.window_300_ms() > 0.0);
+        assert!(p.window_300_ms() < p.window_100_ms());
+        assert!(p.window_100_ms() < p.hit_window_50_ms());
+        assert!(p.hit_samples().is_empty());
+
+        let c = clock();
+        let field = Field::new(640.0, 480.0);
+        let (sx, sy) = field.to_screen(200.0, 150.0);
+
+        // Circle 0 at 1000 ms: hit 10 ms early (Hit300).
+        p.queue_move(&c, 980_000_000, &field, sx, sy);
+        p.queue_button(&c, 990_000_000, Button::K1, true);
+        p.queue_button(&c, 1_010_000_000, Button::K1, false);
+        p.update(&c, 1_050_000_000);
+
+        // Circle 1 at 2000 ms: hit 45 ms late (Hit100 at OD 8: w300=31.5ms, w100=75.5ms).
+        p.queue_button(&c, 2_045_000_000, Button::K1, true);
+        p.queue_button(&c, 2_065_000_000, Button::K1, false);
+        p.update(&c, 2_100_000_000);
+
+        // Circle 2 at 3000 ms: no click -> Miss once past 50 window.
+        p.update(&c, 3_500_000_000);
+
+        let samples = p.hit_samples();
+        assert_eq!(samples.len(), 3, "all three judged circles should be recorded");
+        for sample in samples {
+            assert!(
+                (0.0..=1.0).contains(&sample.time_frac),
+                "time_frac must be bounded in 0..=1, got {}",
+                sample.time_frac
+            );
+        }
+
+        assert!((samples[0].time_frac - 0.0).abs() < 1e-5);
+        assert!((samples[0].error_ms - (-10.0)).abs() < 0.2, "got {}", samples[0].error_ms);
+        assert_eq!(samples[0].result, HitResult::Hit300);
+
+        assert!((samples[1].time_frac - 0.5).abs() < 1e-5);
+        assert!((samples[1].error_ms - 45.0).abs() < 0.2, "got {}", samples[1].error_ms);
+        assert_eq!(samples[1].result, HitResult::Hit100);
+
+        assert!((samples[2].time_frac - 1.0).abs() < 1e-5);
+        assert_eq!(samples[2].result, HitResult::Miss);
+    }
+
+    #[test]
+    fn quick_save_and_quick_load_restore_state_and_mark_practice_used() {
+        let mut b = ChartBuilder::new(Difficulty { cs: 4.0, od: 8.0, ar: 9.0, hp: 5.0 });
+        b.circle(1_000 * MS, to_fx(200.0), to_fx(150.0));
+        b.circle(2_000 * MS, to_fx(200.0), to_fx(150.0));
+        b.circle(3_000 * MS, to_fx(200.0), to_fx(150.0));
+        let mut p = Play::new(Arc::new(b.build()), String::new(), [0; 16], 0, 0, 0, MapSounds::default(), None);
+
+        assert_eq!(p.checkpoint_time(), None);
+        assert_eq!(p.quick_load(), None);
+        assert!(!p.practice_used);
+
+        let c = clock();
+        let field = Field::new(640.0, 480.0);
+        let (sx, sy) = field.to_screen(200.0, 150.0);
+
+        // Hit circle 0 to earn score and combo.
+        p.queue_move(&c, 980_000_000, &field, sx, sy);
+        p.queue_button(&c, 1_000_000_000, Button::K1, true);
+        p.queue_button(&c, 1_020_000_000, Button::K1, false);
+        p.update(&c, 1_100_000_000);
+        let saved_combo = p.game.combo();
+        let saved_score = p.game.score();
+        assert_eq!(saved_combo, 1);
+        assert!(saved_score > 0);
+
+        // Save checkpoint.
+        let saved_t = p.quick_save();
+        assert_eq!(saved_t, p.now);
+        assert_eq!(p.checkpoint_time(), Some(saved_t));
+        assert!(!p.practice_used, "saving alone does not mark practice_used");
+
+        // Advance past circle 1 so it misses, and hold K2 to verify quick_load clears key_held.
+        p.queue_button(&c, 2_300_000_000, Button::K2, true);
+        p.update(&c, 2_500_000_000);
+        assert_eq!(p.game.combo(), 0);
+        p.failed = true;
+        p.done = true;
+        p.retry_requested = true;
+
+        // Load checkpoint and verify full restoration.
+        let loaded = p.quick_load();
+        assert_eq!(loaded, Some(saved_t));
+        assert_eq!(p.now, saved_t);
+        assert_eq!(p.game.combo(), saved_combo);
+        assert_eq!(p.game.score(), saved_score);
+        assert!(!p.failed);
+        assert!(!p.done);
+        assert!(!p.retry_requested);
+        assert!(p.practice_used);
+        assert!(p.pending.is_empty());
+        assert_eq!(p.key_held, [false; 4]);
+    }
+
+    #[test]
+    fn scrub_to_jumps_backward_and_forward_and_marks_practice_used() {
+        let c_arc = chart();
+        let mut p = Play::new(c_arc, String::new(), [0; 16], 0, 0, 0, MapSounds::default(), None);
+        let c = clock();
+        let end = p.end_time();
+        assert!(end > 10_000 * MS);
+
+        // Play forward past several 2 s keyframe intervals.
+        for sec in 1..=6u64 {
+            p.update(&c, sec * 1_000_000_000);
+        }
+        assert!(!p.practice_used);
+        assert!(!p.live_keyframes.is_empty(), "periodic live keyframes should be captured");
+
+        // Forward scrub beyond end clamps to end_time and marks practice_used.
+        let clamped_hi = p.scrub_to(end + 5_000 * MS);
+        assert_eq!(clamped_hi, end);
+        assert_eq!(p.now, end);
+        assert!(p.practice_used);
+        assert!(!p.failed);
+        assert!(!p.done);
+
+        // Backward scrub to mid-map restores cleanly without failing.
+        let mid = 4_500 * MS;
+        let landed = p.scrub_to(mid);
+        assert_eq!(landed, mid);
+        assert_eq!(p.now, mid);
+        assert!(!p.failed);
+        assert_eq!(p.game.failed(), None);
+
+        // Negative scrub clamps to 0.
+        let clamped_lo = p.scrub_to(-5_000 * MS);
+        assert_eq!(clamped_lo, 0);
+        assert_eq!(p.now, 0);
+        assert_eq!(p.game.summary().miss, 0);
+    }
+
+    #[test]
+    fn timeline_time_at_maps_pointer_coordinates_and_rejects_outside() {
+        let p = Play::new(chart(), String::new(), [0; 16], 0, 0, 0, MapSounds::default(), None);
+        let (w, h) = (1280.0, 720.0);
+        let r = Play::timeline_rect(w, h);
+        let end = p.end_time();
+        assert!(end > 0);
+
+        // Outside rect -> None.
+        assert_eq!(p.timeline_time_at(r.x - 1.0, r.y + r.h * 0.5, w, h), None);
+        assert_eq!(p.timeline_time_at(r.x + r.w + 1.0, r.y + r.h * 0.5, w, h), None);
+        assert_eq!(p.timeline_time_at(r.x + r.w * 0.5, r.y - 1.0, w, h), None);
+        assert_eq!(p.timeline_time_at(r.x + r.w * 0.5, r.y + r.h + 1.0, w, h), None);
+
+        // Left edge -> 0, centre -> end / 2, near right edge -> ~end.
+        assert_eq!(p.timeline_time_at(r.x, r.y + r.h * 0.5, w, h), Some(0));
+        let mid = p.timeline_time_at(r.x + r.w * 0.5, r.y + r.h * 0.5, w, h).unwrap();
+        assert!((mid - end / 2).abs() <= MS, "mid={mid}, expected ~{}", end / 2);
+        let near_end = p.timeline_time_at(r.x + r.w - 0.01, r.y + r.h * 0.5, w, h).unwrap();
+        assert!(near_end <= end && end - near_end < 50 * MS, "near_end={near_end}, end={end}");
+    }
+
+    #[test]
+    fn scrubbing_timeline_renders_when_visible_with_strain_checkpoint_and_breaks() {
+        let mut b = ChartBuilder::new(Difficulty { cs: 4.0, od: 8.0, ar: 9.0, hp: 5.0 });
+        b.breaks(&[(3_000, 6_000)]);
+        b.circle(2_000 * MS, to_fx(200.0), to_fx(150.0));
+        b.circle(10_000 * MS, to_fx(200.0), to_fx(150.0));
+        let mut p = Play::new(Arc::new(b.build()), String::new(), [0; 16], 0, 0, 0, MapSounds::default(), None);
+        p.now = 4_000 * MS;
+        p.quick_save();
+        p.now = 7_000 * MS;
+
+        let mut attrs = rsu_core::pp::DifficultyAttributes::default();
+        attrs.stars = 5.42;
+        attrs.strain_peaks = vec![0.2, 0.5, 1.0, 0.7, 0.3];
+        p.set_difficulty(attrs, 1.0);
+
+        let mut s = p.settings;
+        s.draw_hud = false;
+        s.draw_scrubbing_timeline = true;
+        s.draw_scrubbing_timeline_strain_graph = true;
+        p.set_settings(s);
+
+        let mut storage = vec![std::mem::MaybeUninit::<rsu_gfx::Inst>::uninit(); 8192];
+        // Hidden by default.
+        p.scrubbing_visible = false;
+        let mut batch = unsafe { Batch::over(storage.as_mut_ptr().cast(), storage.len()) };
+        p.draw(&mut batch, &Skin::default(), 1280.0, 720.0);
+        let hidden_len = batch.len();
+
+        // Visible: draws rounded background + border + break band + 120 strain bars + gold checkpoint + white playhead + text.
+        p.scrubbing_visible = true;
+        let mut batch = unsafe { Batch::over(storage.as_mut_ptr().cast(), storage.len()) };
+        p.draw(&mut batch, &Skin::default(), 1280.0, 720.0);
+        let items = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<rsu_gfx::Inst>(), batch.len()) };
+        assert!(batch.len() > hidden_len + 120, "expected timeline + strain graph instances");
+        assert!(items.iter().any(|v| v.kind == rsu_gfx::KIND_RRECT), "timeline must draw rounded bar");
+        assert!(items.iter().any(|v| v.kind == rsu_gfx::KIND_RECT && v.color == [255, 205, 60, 240]),
+            "gold checkpoint marker must be drawn");
+        assert!(items.iter().any(|v| v.kind == rsu_gfx::KIND_RECT && v.color == [255, 255, 255, 250]),
+            "white playhead marker must be drawn");
+    }
+
+    #[test]
+    fn live_stats_hud_renders_pp_perfectpp_and_totalstars() {
+        let mut p = Play::new(chart(), String::new(), [0; 16], 0, 0, 0, MapSounds::default(), None);
+        let mut attrs = rsu_core::pp::DifficultyAttributes::default();
+        attrs.stars = 6.25;
+        p.set_difficulty(attrs, 1.0);
+
+        let mut s = p.settings;
+        s.draw_score = false;
+        s.draw_combo = false;
+        s.draw_accuracy = false;
+        s.draw_progressbar = false;
+        s.draw_hiterrorbar = false;
+        s.draw_scorebar = false;
+        s.draw_stats_pp = true;
+        s.draw_stats_perfectpp = true;
+        s.draw_stats_totalstars = true;
+        p.set_settings(s);
+
+        let mut storage = vec![std::mem::MaybeUninit::<rsu_gfx::Inst>::uninit(); 4096];
+        let mut batch = unsafe { Batch::over(storage.as_mut_ptr().cast(), storage.len()) };
+        p.draw_hud(&mut batch, &Skin::default(), 1280.0, 720.0, &Field::new(1280.0, 720.0));
+        assert!(batch.len() > 2, "live stats HUD should draw background and PP/SS/Stars text");
     }
 }

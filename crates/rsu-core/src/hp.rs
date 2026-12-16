@@ -17,6 +17,12 @@ use crate::Time;
 /// A full bar.
 pub const FULL: i64 = 1 << 40;
 
+/// HP drain policy values matching `ExperimentalRules::drain_type`.
+pub const DRAIN_NONE: u8 = 0;
+pub const DRAIN_VR: u8 = 1;
+pub const DRAIN_STABLE: u8 = 2;
+pub const DRAIN_LAZER: u8 = 3;
+
 /// Slider parts, for the health they give or cost.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Part {
@@ -70,6 +76,55 @@ pub fn spinner_turn(bonus: bool) -> i64 {
 /// A slider part that was missed: a quarter of a miss.
 pub fn part_miss(hp: f32) -> i64 {
     miss(hp) / 4
+}
+
+/// Passive drain rate per microsecond under the selected `drain_type`.
+pub fn effective_drain_rate(base_rate: i64, drain_type: u8) -> i64 {
+    match drain_type {
+        DRAIN_NONE | DRAIN_LAZER => 0,
+        DRAIN_VR => base_rate / 2,
+        _ => base_rate, // Stable (2)
+    }
+}
+
+/// Health change for a final result under the selected `drain_type`.
+pub fn result_delta_for(hp: f32, result: HitResult, drain_type: u8) -> i64 {
+    match drain_type {
+        DRAIN_NONE => 0,
+        DRAIN_VR => match result {
+            HitResult::Miss => miss(hp) / 2,
+            HitResult::Hit50 => units(0.4),
+            HitResult::Hit100 => units(2.2),
+            HitResult::Hit300 => units(10.0),
+        },
+        // Stable (2) and Lazer (3): 300/100/50 recover HP, Miss subtracts HP scaled by `hp`.
+        _ => result_delta(hp, result),
+    }
+}
+
+/// Health change for a hit slider part under the selected `drain_type`.
+pub fn part_hit_for(part: Part, drain_type: u8) -> i64 {
+    match drain_type {
+        DRAIN_NONE => 0,
+        _ => part_hit(part),
+    }
+}
+
+/// Health change for a missed slider part under the selected `drain_type`.
+pub fn part_miss_for(hp: f32, drain_type: u8) -> i64 {
+    match drain_type {
+        DRAIN_NONE => 0,
+        DRAIN_VR => part_miss(hp) / 2,
+        _ => part_miss(hp),
+    }
+}
+
+/// Health change for a live Spun Out full turn under the selected `drain_type`.
+pub fn spinner_turn_for(bonus: bool, drain_type: u8) -> i64 {
+    match drain_type {
+        DRAIN_NONE => 0,
+        _ => spinner_turn(bonus),
+    }
 }
 
 impl Chart {

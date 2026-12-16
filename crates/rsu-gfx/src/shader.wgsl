@@ -29,6 +29,9 @@ const KIND_SPRITE: u32 = 5u;
 // makes it an outline that many sixteenths of a pixel thick.
 const KIND_RRECT: u32 = 6u;
 const KIND_SECTOR: u32 = 8u;
+// Radial darkness mask (Flashlight): clear inside p0, smoothly darkening to
+// full color.a over feather width p1 / 16.0.
+const KIND_FLASHLIGHT: u32 = 9u;
 // Flag: `center` is an offset from the latched cursor, not a screen position.
 // The CPU never bakes the cursor into vertex data; it only updates the
 // uniform right before submit.
@@ -135,6 +138,10 @@ fn fs(i: VsOut) -> @location(0) vec4<f32> {
         let cx = min(u32(uv.x * 3.0), 2u);
         let cy = min(u32(uv.y * 5.0), 4u);
         a = f32((i.p1 >> (cy * 3u + cx)) & 1u);
+    } else if (i.kind == KIND_FLASHLIGHT) {
+        let d = length(i.local);
+        let feather = max(f32(i.p1) / 16.0, 1.0);
+        a = smoothstep(i.p0, i.p0 + feather, d);
     }
     let alpha = i.color.a * a;
     return vec4<f32>(i.color.rgb * alpha, alpha);

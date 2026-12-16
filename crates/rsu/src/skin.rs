@@ -164,10 +164,11 @@ pub struct Skin {
 pub const GRADES: [&str; 8] = ["SS", "S", "A", "B", "C", "D", "SSH", "SH"];
 /// The mods there are button images for, by the bit osu! gives each, in the
 /// order of `Menu::mods`.
-pub const MOD_IMAGES: [(u32, &str); 14] = [
+pub const MOD_IMAGES: [(u32, &str); 15] = [
     (2, "easy"),
     (1, "nofail"),
     (256, "halftime"),
+    (rsu_core::mods::DAYCORE, "daycore"),
     (16, "hardrock"),
     (32, "suddendeath"),
     (16384, "perfect"),
@@ -212,7 +213,7 @@ pub struct Menu {
     pub pause: [Option<Sprite>; 3],
     pub pause_overlay: Option<Sprite>,
     /// In the order of `MOD_IMAGES`.
-    pub mods: [Option<Sprite>; 14],
+    pub mods: [Option<Sprite>; 15],
 }
 
 impl Default for Menu {
@@ -238,7 +239,7 @@ impl Default for Menu {
             grades_small: [None; 8],
             pause: [None; 3],
             pause_overlay: None,
-            mods: [None; 14],
+            mods: [None; 15],
         }
     }
 }

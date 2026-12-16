@@ -13,7 +13,7 @@ use std::fmt::Write;
 use rsu_audio::clock::ClockModel;
 use rsu_audio::SAMPLE_RATE;
 use rsu_gfx::{Batch, Gfx, PresentMode};
-use rsu_platform::evdev::EvdevInput;
+use rsu_platform::input::Input as DeviceInput;
 use rsu_platform::window::{FrameFeedback, FEEDBACK_HW_CLOCK, FEEDBACK_VSYNC, FEEDBACK_ZERO_COPY};
 use rsu_rt::alloc_guard::hot_allocs;
 use rsu_telemetry::{Hist, Ring, Running};
@@ -23,6 +23,10 @@ const GRAPH_FRAMES: usize = 512;
 
 pub struct Metrics {
     pub frame_time: Hist,
+    #[cfg(windows)]
+    pub sample_to_present: Hist,
+    #[cfg(windows)]
+    gpu_fence: Hist,
     frame_ring: Ring<GRAPH_FRAMES>,
     /// evdev sample timestamp -> present returned, first frame showing it.
     pub cursor_to_present: Hist,
@@ -75,6 +79,10 @@ impl Metrics {
     pub fn new() -> Self {
         Metrics {
             frame_time: Hist::new(BUCKET_NS),
+            #[cfg(windows)]
+            sample_to_present: Hist::new(5_000),
+            #[cfg(windows)]
+            gpu_fence: Hist::new(2_000),
             frame_ring: Ring::new(),
             cursor_to_present: Hist::new(BUCKET_NS),
             window_cursor_to_present: Hist::new(BUCKET_NS),
@@ -115,6 +123,8 @@ impl Metrics {
 
     /// Durations of the frame's steps, smoothed for display.
     pub fn stages(&mut self, acquire: u64, logic: u64, record: u64, wait: u64, submit: u64) {
+        #[cfg(windows)]
+        self.gpu_fence.record(wait);
         for (s, v) in self.stage_us.iter_mut().zip([acquire, logic, record, wait, submit]) {
             *s += (v as f32 / 1e3 - *s) * 0.02;
         }
@@ -164,7 +174,27 @@ impl Metrics {
         self.shown_frames = self.frames;
     }
 
-    pub fn print_summary(&self, gfx: &Gfx, backend: &str, input: Option<&EvdevInput>, audio: bool, clock: ClockModel) {
+    fn report_histograms(&self) -> impl IntoIterator<Item = (&'static str, &Hist)> {
+        let sc = &self.screen;
+        [
+                ("frame", &self.frame_time),
+                ("present_screen", &sc.present_to_screen),
+                ("evdev_present", &self.cursor_to_present),
+                ("window_present", &self.window_cursor_to_present),
+                ("key_present", &self.key_to_present),
+                ("key_sound", &self.key_to_sound),
+                ("cursor_screen", &sc.cursor_to_screen),
+                ("key_screen", &sc.key_to_screen),
+                ("pointer_interval", &self.pointer_interval),
+                ("clock_error", &self.clock_resid),
+                #[cfg(windows)]
+                ("sample_to_present", &self.sample_to_present),
+                #[cfg(windows)]
+                ("gpu_fence", &self.gpu_fence),
+        ]
+    }
+
+    pub fn print_summary(&self, gfx: &Gfx, backend: &str, input: Option<&DeviceInput>, audio: bool, clock: ClockModel) {
         let h = |name: &str, h: &Hist| {
             if h.count() == 0 {
                 println!("  {name:<28} no samples");
@@ -183,7 +213,7 @@ impl Metrics {
         if self.frame_time.mean_ns() > 0 {
             println!("  {:<28} {:.0}", "mean fps", 1e9 / self.frame_time.mean_ns() as f64);
         }
-        h("evdev cursor -> present", &self.cursor_to_present);
+        h(if cfg!(windows) { "raw receipt -> present" } else { "evdev cursor -> present" }, &self.cursor_to_present);
         h("window cursor -> present", &self.window_cursor_to_present);
         h("key -> present", &self.key_to_present);
         h("key -> sound (reported)", &self.key_to_sound);
@@ -248,7 +278,70 @@ impl Metrics {
             );
         }
         println!("  {:<28} {}", "rust allocations in frames", self.allocs());
+        if let Some(path) = std::env::var_os("RSU_DIAGNOSTICS").filter(|s| !s.is_empty()) {
+            let path = std::path::Path::new(&path);
+            let result = std::fs::File::create_new(path).and_then(|mut file| {
+                use std::io::Write;
+                writeln!(file, "rsu diagnostics v1 | {} | {} {} | threads={}", env!("CARGO_PKG_VERSION"),
+                    std::env::consts::OS, std::env::consts::ARCH, std::thread::available_parallelism().map_or(0, |v| v.get()))?;
+                writeln!(file, "window={backend} extent={:?} present={} gpu={:?}", gfx.extent(), self.present_mode.name(), gfx.device_name())?;
+                writeln!(file, "last_cursor={} direct_input={} audio_open={} clock_valid={}",self.cursor_source.name(),input.is_some(),audio,clock.valid)?;
+                if let Some(i)=input {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    writeln!(file,"queue_overflows={} input_read_drops={}",i.stats.queue_overflows.load(Relaxed),i.stats.kernel_drops.load(Relaxed))?;
+                }
+                if audio && clock.valid {
+                    writeln!(file,"mixer_hz={SAMPLE_RATE} quantum_frames={} estimated_delay_frames={:.2}",clock.quantum,clock.delay_frames)?;
+                }
+                #[cfg(windows)]
+                writeln!(file,"requested: raw_input={} raw_mouse={} wasapi_low={}",
+                    std::env::var("RSU_RAW_INPUT").as_deref()==Ok("1"),std::env::var("RSU_RAW_MOUSE").as_deref()==Ok("1"),std::env::var("RSU_WASAPI").as_deref()==Ok("low"))?;
+                writeln!(file,"Software timing in ms; present is not physical display latency. Sound is estimated.")?;
+                for (name,hist) in self.report_histograms() {
+                    let label=if name=="evdev_present" {"direct_pointer_present"} else {name};
+                    writeln!(file,"{label}: {}",diagnostic_row(hist))?;
+                }
+                file.sync_all()
+            });
+            match result {
+                Ok(()) => eprintln!("Diagnostics saved: {}",path.display()),
+                Err(e) => eprintln!("Diagnostics not saved: {e}"),
+            }
+        }
+        // Opt-in export at shutdown only. Leave the normal summary and frame loop alone.
+        if std::env::var_os("RSU_LATENCY_REPORT").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            for (name, hist) in self.report_histograms() {
+
+                println!("latency_v1 {name} {} {} {} {} {} {} {} {}", hist.count(), hist.bucket_ns(),
+                    hist.buckets()[Hist::N - 1], hist.percentile_ns(0.5), hist.percentile_ns(0.95),
+                    hist.percentile_ns(0.99), hist.percentile_ns(0.999), hist.max_ns());
+            }
+        }
     }
+}
+
+fn diagnostic_row(hist: &Hist) -> String {
+    let n = hist.count();
+    if n == 0 { return "no samples".into(); }
+    let tail = hist.buckets()[Hist::N-1] as u64;
+    let q = |pct: u64| {
+        if (n as u128 * pct as u128) > (n-tail) as u128 * 100 {
+            "saturated".into()
+        } else {
+            format!("{:.4}", ms(hist.percentile_ns(pct as f64 / 100.)))
+        }
+    };
+    format!("n={n} p50={} p95={} p99={} max={:.4} last_bucket={tail}",q(50),q(95),q(99),ms(hist.max_ns()))
+}
+
+#[test]
+fn diagnostics_missing_and_clipped() {
+    let mut hist = Hist::new(1000);
+    assert_eq!(diagnostic_row(&hist), "no samples");
+    for _ in 0..98 { hist.record(2000); }
+    for _ in 0..2 { hist.record(Hist::N as u64 * 1000); }
+    let row = diagnostic_row(&hist);
+    assert!(row.contains("p99=saturated") && !row.contains("p95=saturated"));
 }
 
 /// Facts the overlay shows that are not measurements.
@@ -324,7 +417,7 @@ pub fn draw(batch: &mut Batch, m: &mut Metrics, info: &Info, _w: f32, _h: f32, n
         "KEY -> PRESENT     P50 {:.2}  P99 {:.2} MS   KEYS: {}",
         s.key[0],
         s.key[1],
-        if info.evdev_keys { "EVDEV" } else { "WINDOW-SYSTEM" }
+        if !info.evdev_keys { "WINDOW-SYSTEM" } else if cfg!(windows) { "RAW INPUT" } else { "EVDEV" }
     );
     put(batch, &mut line, TEXT);
 

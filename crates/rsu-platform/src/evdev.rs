@@ -17,7 +17,7 @@
 
 use std::ffi::CStr;
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use rsu_rt::{seqlock, spsc};
@@ -54,62 +54,7 @@ const fn eviocgname(len: u64) -> libc::c_ulong {
 }
 const EVIOCSCLOCKID: libc::c_ulong = ioc(IOC_WRITE, 0xa0, 4);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InputKind {
-    /// Absolute pointer moved; `x`/`y` are raw device units.
-    Motion,
-    /// Keyboard key; `code` is the evdev key code.
-    Key,
-    /// Pointer button or pen tip; `code` is the evdev button code.
-    Button,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct InputEvent {
-    /// Kernel timestamp, CLOCK_MONOTONIC nanoseconds.
-    pub t_ns: u64,
-    pub kind: InputKind,
-    /// Index into [`EvdevInput::devices`].
-    pub dev: u8,
-    pub pressed: bool,
-    pub code: u16,
-    pub x: i32,
-    pub y: i32,
-}
-
-/// Newest absolute pointer sample. `t_ns == 0` means "none yet".
-#[derive(Clone, Copy, Debug, Default)]
-pub struct CursorSample {
-    pub t_ns: u64,
-    pub x: i32,
-    pub y: i32,
-    pub dev: u8,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeviceKind {
-    AbsPointer,
-    Keyboard,
-}
-
-#[derive(Clone, Debug)]
-pub struct DeviceInfo {
-    pub name: String,
-    pub kind: DeviceKind,
-    /// Axis ranges for absolute pointers: (min, max) for X and Y.
-    pub x_range: (i32, i32),
-    pub y_range: (i32, i32),
-}
-
-#[derive(Default)]
-pub struct Stats {
-    /// Events lost because the game thread stopped draining the queue.
-    pub queue_overflows: AtomicU64,
-    /// SYN_DROPPED from the kernel: its per-client buffer overflowed.
-    pub kernel_drops: AtomicU64,
-    /// Whether the reader thread got SCHED_FIFO.
-    pub realtime: AtomicBool,
-}
+pub use crate::input::{CursorSample, DeviceInfo, DeviceKind, InputEvent, InputKind, Stats};
 
 pub struct EvdevInput {
     pub events: spsc::Consumer<InputEvent>,

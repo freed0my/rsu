@@ -65,7 +65,7 @@ fn fs(i: VsOut) -> @location(0) vec4<f32> {
     // right opacity and colour when the track is translucent.
     let rgb = mix(mix(outer, inner, t) * 0.7, pc.border.rgb, in_border);
     let opacity = mix(0.7, 1.0, in_border);
-    let fade = a * pc.track.a;
+    let fade = a * clamp(pc.track.a, 0.0, 1.0);
     let alpha = opacity * fade;
     return vec4<f32>(rgb * fade, alpha);
 }

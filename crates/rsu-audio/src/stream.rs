@@ -193,6 +193,11 @@ pub struct Window<'a> {
 }
 
 impl Window<'_> {
+    /// Check the same generation and ring bounds that frame() will read.
+    pub(crate) fn buffered(&self, first: u64, end: u64) -> bool {
+        first >= self.length || (self.lo <= first && self.hi >= end.min(self.length)) || self.stream.failed()
+    }
+
     /// The frame at `pos`, or silence if it is not there (or past the end).
     #[inline]
     pub fn frame(&mut self, pos: u64) -> [f32; 2] {
@@ -538,6 +543,53 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Stand in for a delayed decoder, publishing only the requested generation.
+    #[test]
+    fn cold_seek_preserves_first_sample_and_clock_until_ready() {
+        use crate::clock::ClockModel;
+        use crate::mixer::{AudioCmd, Cycle, Mixer, MixerConfig};
+        use rsu_rt::{seqlock, spsc};
+        let stream = Arc::new(Stream::new(PathBuf::new()));
+        let (mut tx, rx) = spsc::channel(16);
+        let (cw, cr) = seqlock::channel(ClockModel::INVALID);
+        let mut mixer = Mixer::new(MixerConfig {
+            music: Some(stream.clone()), music_start: 1000, music_gain: 1.0,
+            metronome: None, metronome_gain: 0.0, samples: Arc::new([]),
+        }, rx, cw, spsc::channel(16).0, spsc::channel(16).0);
+        let mut now = 1_000_000_000;
+        let mut cycle = || {
+            let mut out = [0.0; 128];
+            now += 1_333_333;
+            mixer.process(&mut out, Cycle { now_ns: now, delay_frames: 0.0 });
+            (out[0], cr.read())
+        };
+        // Force a new generation, then restart before the first decode finishes.
+        for target in [720_000, 0] {
+            tx.push(AudioCmd::Seek((target + 1000) as f64)).unwrap();
+            for _ in 0..4 {
+                let (sample, clock) = cycle();
+                assert_eq!(sample, 0.0);
+                assert!(!clock.valid, "clock advanced over undecoded music");
+            }
+            assert_eq!(unpack(stream.want.load(Ordering::Acquire)).1, target);
+        }
+        let (gen, _) = unpack(stream.want.load(Ordering::Acquire));
+        stream.put(0, 0.25, 0.25);
+        stream.seg_start.store(pack(gen, 0), Ordering::Release);
+        stream.seg_end.store(pack(gen, 8192), Ordering::Release);
+        let (sample, clock) = cycle();
+        assert_eq!(sample, 0.25);
+        assert!(clock.valid);
+        assert_eq!(clock.pos0, 1000.0);
+        assert_eq!(stream.underruns(), 0);
+        // A stalled decoder must not freeze playback indefinitely.
+        tx.push(AudioCmd::Seek(721_000.0)).unwrap();
+        assert!(!cycle().1.valid);
+        for _ in 0..400 { cycle(); }
+        assert!(cycle().1.valid);
+        assert!(stream.underruns() > 0);
     }
 
     /// Plays the mixer's part by hand: asks, waits for the decoder, reads.

@@ -10,6 +10,7 @@ pub mod handoff;
 pub mod mixer;
 pub mod resample;
 pub mod stream;
+pub mod stretch;
 
 /// The engine's fixed internal format: 48 kHz interleaved stereo f32.
 /// Tracks are converted to it once at load time so the callback only mixes.

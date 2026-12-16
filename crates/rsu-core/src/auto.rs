@@ -7,7 +7,82 @@ use crate::{Fx, Time, FX_ONE, MS};
 
 /// How fast the perfect player spins: comfortably above any requirement,
 /// just below the cap.
-const SPIN_RPM: f64 = 450.0;
+pub const SPIN_RPM: f64 = 450.0;
+
+/// Radius of the circle traced by autoplay/autopilot during spinners.
+pub const SPIN_RADIUS: Fx = 100 * FX_ONE;
+
+/// Position on the autoplay/autopilot spinner circle at time `t` for a spinner starting at `start_t`.
+pub fn spinner_cursor(start_t: Time, t: Time) -> (Fx, Fx) {
+    let a = (t - start_t).max(0) as f64 / 60e6 * SPIN_RPM * std::f64::consts::TAU;
+    (
+        CENTRE.0 + (SPIN_RADIUS as f64 * a.cos()) as Fx,
+        CENTRE.1 + (SPIN_RADIUS as f64 * a.sin()) as Fx,
+    )
+}
+
+/// Start position of an object for autoplay/autopilot.
+pub fn object_start_pos(o: &crate::chart::HitObject) -> (Fx, Fx) {
+    match o.kind {
+        ObjectKind::Spinner => (CENTRE.0 + SPIN_RADIUS, CENTRE.1),
+        _ => (o.x, o.y),
+    }
+}
+
+/// End position of an object for autoplay/autopilot.
+pub fn object_end_pos(chart: &Chart, o: &crate::chart::HitObject) -> (Fx, Fx) {
+    match o.kind {
+        ObjectKind::Circle => (o.x, o.y),
+        ObjectKind::Slider => chart.slider_end_position(o),
+        ObjectKind::Spinner => spinner_cursor(o.t, o.end),
+    }
+}
+
+/// Pure chart-based autopilot cursor position at map time `t`.
+/// Tracks active sliders and spinners and smoothly interpolates between objects,
+/// arriving at each object before its hit window opens.
+pub fn autopilot_cursor(chart: &Chart, t: Time) -> Option<(Fx, Fx)> {
+    if chart.objects.is_empty() {
+        return None;
+    }
+    for o in &chart.objects {
+        if o.t > t {
+            break;
+        }
+        if t <= o.end {
+            return Some(match o.kind {
+                ObjectKind::Slider => chart.ball_at(o, t),
+                ObjectKind::Spinner => spinner_cursor(o.t, t),
+                ObjectKind::Circle => (o.x, o.y),
+            });
+        }
+    }
+    let next_idx = chart.objects.partition_point(|o| o.t <= t);
+    if next_idx == 0 {
+        return Some(object_start_pos(&chart.objects[0]));
+    }
+    if next_idx >= chart.objects.len() {
+        return Some(object_end_pos(chart, &chart.objects[chart.objects.len() - 1]));
+    }
+    let prev = &chart.objects[next_idx - 1];
+    let next = &chart.objects[next_idx];
+    let prev_pos = object_end_pos(chart, prev);
+    let next_pos = object_start_pos(next);
+    let prev_end = prev.end;
+    let arrive = (next.t - chart.window_50).max(prev_end);
+    if t <= prev_end {
+        Some(prev_pos)
+    } else if t >= arrive || arrive <= prev_end {
+        Some(next_pos)
+    } else {
+        let num = (t - prev_end) as i128;
+        let den = (arrive - prev_end) as i128;
+        Some((
+            prev_pos.0 + ((next_pos.0 - prev_pos.0) as i128 * num / den) as Fx,
+            prev_pos.1 + ((next_pos.1 - prev_pos.1) as i128 * num / den) as Fx,
+        ))
+    }
+}
 
 /// Inputs that hit every object exactly on time, alternating keys, riding
 /// slider balls and spinning spinners.

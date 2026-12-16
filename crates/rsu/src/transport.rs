@@ -27,6 +27,8 @@ pub struct Transport {
     music: Option<Arc<Stream>>,
     pub speed: f64,
     pub paused: bool,
+    last_preserve_pitch: Option<bool>,
+    last_pitch: Option<f64>,
 }
 
 impl Transport {
@@ -55,6 +57,8 @@ impl Transport {
             stale_epoch: None,
             speed: 1.0,
             paused: false,
+            last_preserve_pitch: None,
+            last_pitch: None,
         }
     }
 
@@ -109,6 +113,37 @@ impl Transport {
         self.jump(AudioCmd::Speed(speed));
         if !self.audio {
             self.refit_free(now_ns, pos);
+        }
+    }
+
+    pub fn set_pitch(&mut self, pitch: f64) {
+        if self.last_pitch != Some(pitch) {
+            self.last_pitch = Some(pitch);
+            let _ = self.cmds.push(AudioCmd::Pitch(pitch));
+        }
+    }
+
+    pub fn set_preserve_pitch(&mut self, preserve: bool) {
+        if self.last_preserve_pitch != Some(preserve) {
+            self.last_preserve_pitch = Some(preserve);
+            let _ = self.cmds.push(AudioCmd::PreservePitch(preserve));
+        }
+    }
+
+    /// Configure pitch preservation and pitch override for the active mods:
+    /// DT/HT/custom speed preserve pitch by default (McOsu style), Nightcore
+    /// and Daycore shift pitch with speed, and an explicit pitch override sets
+    /// the pitch directly.
+    pub fn apply_mod_audio(&mut self, game_mods: u32, pitch_override: Option<f32>) {
+        if let Some(p) = pitch_override.filter(|p| p.is_finite() && *p > 0.0) {
+            self.set_preserve_pitch(true);
+            self.set_pitch(p as f64);
+        } else if game_mods & (rsu_core::mods::NIGHTCORE | rsu_core::mods::DAYCORE) != 0 {
+            self.set_preserve_pitch(false);
+            self.set_pitch(1.0);
+        } else {
+            self.set_preserve_pitch(true);
+            self.set_pitch(1.0);
         }
     }
 

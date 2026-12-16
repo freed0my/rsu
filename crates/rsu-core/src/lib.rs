@@ -12,6 +12,7 @@ pub mod auto;
 pub mod chart;
 pub mod game;
 pub mod hp;
+pub mod pp;
 
 pub use chart::{Chart, ChartBuilder, Difficulty, HitObject, NestedKind, ObjectKind};
 pub use game::{Button, Event, Game, HitResult, Input, InputKind, Summary};
@@ -44,33 +45,64 @@ pub mod mods {
     pub const NO_FAIL: u32 = 1;
     /// Easy: circle size, approach rate, accuracy and drain halved.
     pub const EASY: u32 = 2;
+    /// Touch device flag.
+    pub const TOUCH_DEVICE: u32 = 4;
     /// Hidden: no approach circles, objects fade out before their time.
     /// Changes only what is drawn.
     pub const HIDDEN: u32 = 8;
     /// Hard rock: circle size times 1.3, the rest times 1.4 (at most 10),
     /// the playfield flipped upside down.
     pub const HARD_ROCK: u32 = 16;
-    /// UI/live-only until recordings have versioned SD/PF semantics.
+    /// Sudden death: any miss or sliderbreak fails the play immediately.
     pub const SUDDEN_DEATH: u32 = 32;
+    /// Perfect: any judgement below 300 fails the play immediately (set with SUDDEN_DEATH).
     pub const PERFECT: u32 = 16384;
     pub const DOUBLE_TIME: u32 = 64;
     pub const HALF_TIME: u32 = 256;
     /// Relax: objects are clicked for the player and keys are not needed to
     /// follow sliders or spin.
     pub const RELAX: u32 = 128;
-    /// Live-only until recordings can identify these semantics.
+    /// Flashlight: restricts playfield visibility to a circle around the cursor.
+    pub const FLASHLIGHT: u32 = 1024;
+    /// Autoplay: the game plays the map automatically.
+    pub const AUTOPLAY: u32 = 2048;
+    /// Spun out: spinners spin automatically at max RPM.
     pub const SPUN_OUT: u32 = 4096;
+    /// Autopilot: cursor moves automatically to objects; player only clicks.
+    pub const AUTOPILOT: u32 = 8192;
     /// Double time with raised pitch; always set together with DOUBLE_TIME.
     pub const NIGHTCORE: u32 = 512;
+    /// Half time with lowered pitch; always set together with HALF_TIME.
+    pub const DAYCORE: u32 = 1 << 24;
+    /// Target Practice: circle accuracy is judged by distance from center.
+    pub const TARGET: u32 = 8_388_608;
+    /// ScoreV2: slider heads judged by accuracy, normalized 1,000,000 scoring.
+    pub const SCORE_V2: u32 = 536_870_912;
 
     /// Every mod this build plays.
-    pub const KNOWN: u32 = NO_FAIL | EASY | HIDDEN | HARD_ROCK | DOUBLE_TIME | HALF_TIME | RELAX | NIGHTCORE;
+    pub const KNOWN: u32 = NO_FAIL
+        | EASY
+        | TOUCH_DEVICE
+        | HIDDEN
+        | HARD_ROCK
+        | SUDDEN_DEATH
+        | PERFECT
+        | DOUBLE_TIME
+        | HALF_TIME
+        | RELAX
+        | FLASHLIGHT
+        | SPUN_OUT
+        | AUTOPILOT
+        | NIGHTCORE
+        | DAYCORE
+        | TARGET
+        | SCORE_V2;
 
     /// How fast the map runs: 1.5 for double time, 0.75 for half time.
     pub fn speed(mods: u32) -> f64 {
         if mods & (DOUBLE_TIME | NIGHTCORE) != 0 {
             1.5
-        } else if mods & HALF_TIME != 0 {
+        } else if mods & (HALF_TIME | DAYCORE) != 0 {
             0.75
         } else {
             1.0
@@ -147,22 +179,34 @@ pub mod mods {
         if mods & HIDDEN != 0 {
             by(106);
         }
+        if mods & FLASHLIGHT != 0 {
+            by(112);
+        }
+        if mods & SPUN_OUT != 0 {
+            by(90);
+        }
         m
     }
 
-    /// Short names in osu!'s order: NF EZ HD HR DT/NC HT RX.
-    const NAMES: [(u32, &str); 11] = [
+    /// Short names in osu!'s order.
+    const NAMES: [(u32, &str); 17] = [
         (NO_FAIL, "NF"),
         (EASY, "EZ"),
+        (TOUCH_DEVICE, "TD"),
         (HIDDEN, "HD"),
         (HARD_ROCK, "HR"),
         (PERFECT, "PF"),
         (SUDDEN_DEATH, "SD"),
         (NIGHTCORE, "NC"),
         (DOUBLE_TIME, "DT"),
+        (DAYCORE, "DC"),
         (HALF_TIME, "HT"),
+        (FLASHLIGHT, "FL"),
         (RELAX, "RX"),
+        (AUTOPILOT, "AP"),
         (SPUN_OUT, "SO"),
+        (TARGET, "TP"),
+        (SCORE_V2, "V2"),
     ];
 
     /// The mods as "HDHR", "DTRX", or "" for none; displays without
@@ -173,8 +217,12 @@ pub mod mods {
     impl std::fmt::Display for Names {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             for (bit, name) in NAMES {
-                // Nightcore is shown instead of double time, not beside it.
-                if self.0 & bit != 0 && !(bit == DOUBLE_TIME && self.0 & NIGHTCORE != 0) && !(bit == SUDDEN_DEATH && self.0 & PERFECT != 0) {
+                // Nightcore replaces DT, Daycore replaces HT, Perfect replaces SD.
+                if self.0 & bit != 0
+                    && !(bit == DOUBLE_TIME && self.0 & NIGHTCORE != 0)
+                    && !(bit == HALF_TIME && self.0 & DAYCORE != 0)
+                    && !(bit == SUDDEN_DEATH && self.0 & PERFECT != 0)
+                {
                     f.write_str(name)?;
                 }
             }
@@ -217,12 +265,18 @@ pub mod mods {
                     "dt" => DOUBLE_TIME,
                     "nc" => DOUBLE_TIME | NIGHTCORE,
                     "ht" => HALF_TIME,
+                    "dc" => HALF_TIME | DAYCORE,
                     "rx" | "relax" => RELAX,
+                    "fl" => FLASHLIGHT,
+                    "ap" => AUTOPILOT,
+                    "tp" => TARGET,
+                    "v2" => SCORE_V2,
+                    "td" => TOUCH_DEVICE,
                     "so" if live => SPUN_OUT,
                     "sd" => SUDDEN_DEATH,
                     "pf" => SUDDEN_DEATH | PERFECT,
                     "none" | "nm" => 0,
-                    other => return Err(format!("unknown mod '{other}' (known: nf, ez, hd, hr, dt, nc, ht, rx, sd, pf)")),
+                    other => return Err(format!("unknown mod '{other}' (known: nf, ez, td, hd, hr, dt, nc, ht, fl, rx, ap, tp, v2, sd, pf)")),
                 };
             }
         }
@@ -234,6 +288,9 @@ pub mod mods {
         }
         if mods & NO_FAIL != 0 && mods & SUDDEN_DEATH != 0 {
             return Err("no fail and sudden death/perfect exclude each other".into());
+        }
+        if mods & RELAX != 0 && mods & AUTOPILOT != 0 {
+            return Err("relax and autopilot exclude each other".into());
         }
         Ok(mods)
     }
@@ -263,7 +320,11 @@ pub mod mods {
             assert_eq!(name(0).to_string(), "");
             assert_eq!(parse("hdhr"), Ok(HIDDEN | HARD_ROCK));
             assert_eq!(parse("HD, dt"), Ok(HIDDEN | DOUBLE_TIME));
-            assert!(parse("ezhr").is_err() && parse("fl").is_err());
+            assert_eq!(parse("fl"), Ok(FLASHLIGHT));
+            assert_eq!(parse("ap"), Ok(AUTOPILOT));
+            assert_eq!(parse("tp"), Ok(TARGET));
+            assert_eq!(parse("v2"), Ok(SCORE_V2));
+            assert!(parse("ezhr").is_err() && parse("rxap").is_err() && parse("zz").is_err());
         }
 
         #[test]
@@ -287,6 +348,223 @@ pub mod mods {
             assert_eq!(score_ppm(HIDDEN | HARD_ROCK | DOUBLE_TIME), 1_258_432);
             assert_eq!(score_ppm(EASY | HALF_TIME), 150_000);
         }
+    }
+}
+
+/// Easing style for McOsu's `Approach Different` experimental mod.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ApproachStyle {
+    #[default]
+    Linear,
+    Gravity,
+    InOut1,
+    InOut2,
+    Accelerate1,
+    Accelerate2,
+    Accelerate3,
+    Decelerate1,
+    Decelerate2,
+    Decelerate3,
+}
+
+impl ApproachStyle {
+    pub const ALL: [Self; 10] = [
+        Self::Linear,
+        Self::Gravity,
+        Self::InOut1,
+        Self::InOut2,
+        Self::Accelerate1,
+        Self::Accelerate2,
+        Self::Accelerate3,
+        Self::Decelerate1,
+        Self::Decelerate2,
+        Self::Decelerate3,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Linear => "Linear",
+            Self::Gravity => "Gravity",
+            Self::InOut1 => "InOut1",
+            Self::InOut2 => "InOut2",
+            Self::Accelerate1 => "Accel1",
+            Self::Accelerate2 => "Accel2",
+            Self::Accelerate3 => "Accel3",
+            Self::Decelerate1 => "Decel1",
+            Self::Decelerate2 => "Decel2",
+            Self::Decelerate3 => "Decel3",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|&s| s == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+}
+
+/// Complete set of McOsu experimental mods and gameplay rule modifiers.
+/// Shared contract across `rsu-core`, `rsu-formats`, `rsu-audio`, and `rsu`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExperimentalRules {
+    // --- Ruleset & Judging ---
+    pub no_50s: bool,
+    pub no_100s: bool,
+    pub ming3012: bool,
+    pub half_window: bool,
+    pub half_window_allow_300s: bool,
+    pub full_alternate: bool,
+    pub strict_tracking: bool,
+    pub strict_tracking_remove_slider_ticks: bool,
+    pub jigsaw1: bool,
+    pub jigsaw2: bool,
+    pub jigsaw_followcircle_radius_factor: f32,
+    pub endless: bool,
+    pub suddendeath_restart: bool,
+    /// 0 = None, 1 = McOsu, 2 = Stable (default).
+    pub notelock_type: u8,
+    /// 0 = None, 1 = VR, 2 = Stable (default), 3 = Lazer.
+    pub drain_type: u8,
+    /// When false, HP reaching 0 does not fail the play (even without NF).
+    pub drain_kill: bool,
+    pub target_300_percent: f32,
+    pub target_100_percent: f32,
+    pub target_50_percent: f32,
+
+    // --- Chart & Playfield Geometry ---
+    pub flip_left_right: bool,
+    pub flip_up_down: bool,
+    pub no_spinners: bool,
+    pub reverse_sliders: bool,
+    pub random: bool,
+    pub random_seed: u64,
+    pub playfield_rotation: f32,
+    pub playfield_stretch_x: f32,
+    pub playfield_stretch_y: f32,
+
+    // --- Visual, Dynamic Timing & 2D Camera ---
+    pub fading_cursor: bool,
+    pub fading_cursor_combo: u32,
+    pub wobble1: bool,
+    pub wobble2: bool,
+    pub wobble_frequency: f32,
+    pub wobble_strength: f32,
+    pub wobble_rotation_speed: f32,
+    pub ar_wobble: bool,
+    pub ar_wobble_interval: f32,
+    pub ar_wobble_strength: f32,
+    pub timewarp: bool,
+    pub timewarp_multiplier: f32,
+    pub ar_timewarp: bool,
+    pub ar_timewarp_multiplier: f32,
+    pub minimize: bool,
+    pub minimize_multiplier: f32,
+    pub approach_different: bool,
+    pub approach_different_initial_size: f32,
+    pub approach_different_style: ApproachStyle,
+    pub mafham: bool,
+    pub mafham_render_livesize: u32,
+    pub millhioref: bool,
+    pub millhioref_multiplier: f32,
+    pub shirone: bool,
+    pub shirone_combo: u32,
+    pub fps: bool,
+}
+
+impl Default for ExperimentalRules {
+    fn default() -> Self {
+        Self {
+            no_50s: false,
+            no_100s: false,
+            ming3012: false,
+            half_window: false,
+            half_window_allow_300s: true,
+            full_alternate: false,
+            strict_tracking: false,
+            strict_tracking_remove_slider_ticks: false,
+            jigsaw1: false,
+            jigsaw2: false,
+            jigsaw_followcircle_radius_factor: 0.5,
+            endless: false,
+            suddendeath_restart: false,
+            notelock_type: 2,
+            drain_type: 2,
+            drain_kill: true,
+            target_300_percent: 0.5,
+            target_100_percent: 0.7,
+            target_50_percent: 0.95,
+
+            flip_left_right: false,
+            flip_up_down: false,
+            no_spinners: false,
+            reverse_sliders: false,
+            random: false,
+            random_seed: 1,
+            playfield_rotation: 0.0,
+            playfield_stretch_x: 1.0,
+            playfield_stretch_y: 1.0,
+
+            fading_cursor: false,
+            fading_cursor_combo: 50,
+            wobble1: false,
+            wobble2: false,
+            wobble_frequency: 1.0,
+            wobble_strength: 25.0,
+            wobble_rotation_speed: 1.0,
+            ar_wobble: false,
+            ar_wobble_interval: 7.0,
+            ar_wobble_strength: 1.0,
+            timewarp: false,
+            timewarp_multiplier: 1.5,
+            ar_timewarp: false,
+            ar_timewarp_multiplier: 1.5,
+            minimize: false,
+            minimize_multiplier: 0.5,
+            approach_different: false,
+            approach_different_initial_size: 4.0,
+            approach_different_style: ApproachStyle::Linear,
+            mafham: false,
+            mafham_render_livesize: 25,
+            millhioref: false,
+            millhioref_multiplier: 2.0,
+            shirone: false,
+            shirone_combo: 20,
+            fps: false,
+        }
+    }
+}
+
+impl ExperimentalRules {
+    /// True if any experimental mod or non-identity playfield transform is active.
+    pub fn is_active(self) -> bool {
+        self.no_50s
+            || self.no_100s
+            || self.ming3012
+            || self.half_window
+            || self.full_alternate
+            || self.strict_tracking
+            || self.jigsaw1
+            || self.jigsaw2
+            || self.endless
+            || self.flip_left_right
+            || self.flip_up_down
+            || self.no_spinners
+            || self.reverse_sliders
+            || self.random
+            || self.playfield_rotation.abs() > 1e-4
+            || (self.playfield_stretch_x - 1.0).abs() > 1e-4
+            || (self.playfield_stretch_y - 1.0).abs() > 1e-4
+            || self.fading_cursor
+            || self.wobble1
+            || self.wobble2
+            || self.ar_wobble
+            || self.timewarp
+            || self.ar_timewarp
+            || self.minimize
+            || self.approach_different
+            || self.mafham
+            || self.millhioref
+            || self.shirone
+            || self.fps
     }
 }
 

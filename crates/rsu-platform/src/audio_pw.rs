@@ -11,22 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-#[derive(Clone, Copy, Debug)]
-pub struct CycleTime {
-    /// CLOCK_MONOTONIC time of the graph cycle.
-    pub now_ns: u64,
-    /// Frames until a sample written in this cycle is audible, or negative
-    /// if PipeWire could not tell.
-    pub delay_frames: f64,
-}
-
-pub struct PwOptions {
-    pub sample_rate: u32,
-    pub channels: u32,
-    /// Requested graph quantum in frames. PipeWire treats it as a wish: the
-    /// smallest request among active clients wins, within the server limits.
-    pub quantum: u32,
-}
+pub use crate::audio::{CycleTime, OutputOptions as PwOptions};
 
 pub struct PwOutput {
     quit: pw::channel::Sender<()>,

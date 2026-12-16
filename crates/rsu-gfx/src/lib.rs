@@ -13,12 +13,18 @@
 //! submit_present() nothing between the latch and the GPU but two calls
 //! ```
 
+#[cfg(windows)]
+mod exclusive;
+#[cfg(windows)]
+mod reflex;
 use ash::vk;
 use std::ffi::c_void;
 
 /// Handles needed to create a surface; the platform layer provides them.
 #[derive(Clone, Copy, Debug)]
 pub enum SurfaceHandle {
+    #[cfg(windows)]
+    Win32 { hinstance: *mut c_void, hwnd: *mut c_void, exclusive: bool },
     Wayland { display: *mut c_void, surface: *mut c_void },
     Xcb { connection: *mut c_void, window: u32 },
 }
@@ -89,6 +95,7 @@ pub const KIND_CAPSULE: u32 = 4;
 pub const KIND_SPRITE: u32 = 5;
 pub const KIND_RRECT: u32 = 6;
 pub const KIND_SECTOR: u32 = 8;
+pub const KIND_FLASHLIGHT: u32 = 9;
 /// The textures a sprite can come from.
 pub const PAGE_ATLAS: u32 = 0;
 /// A second atlas, for the images of the menus.
@@ -693,6 +700,32 @@ impl Batch {
             uv: [0; 4],
         });
     }
+
+    /// Radial darkness mask (Flashlight): clear inside `inner_r`, smoothly
+    /// darkening to `color` over `feather` pixels, covering `cover` pixels in
+    /// each direction around `(cx, cy)` (or the late-latched cursor with
+    /// `FLAG_AT_CURSOR`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn flashlight(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        cover: f32,
+        inner_r: f32,
+        feather: f32,
+        color: [u8; 4],
+        flags: u32,
+    ) {
+        self.push(Inst {
+            center: [cx, cy],
+            half: [cover, cover],
+            color,
+            kind: KIND_FLASHLIGHT | flags,
+            p0: inner_r.max(0.0),
+            p1: ((feather.max(1.0) * 16.0).round() as u32).max(1),
+            uv: [0; 4],
+        });
+    }
 }
 
 #[repr(C)]
@@ -735,6 +768,10 @@ struct Slot {
 }
 
 pub struct Gfx {
+    #[cfg(windows)]
+    exclusive: Option<exclusive::Access>,
+    #[cfg(windows)]
+    reflex: Option<reflex::Reflex>,
     _entry: ash::Entry,
     instance: ash::Instance,
     surface_loader: ash::khr::surface::Instance,
@@ -742,6 +779,12 @@ pub struct Gfx {
     pdev: vk::PhysicalDevice,
     device: ash::Device,
     queue: vk::Queue,
+    present_wait: Option<ash::khr::present_wait::Device>,
+    present_id: u64,
+    waits: u64,
+    timeouts: u64,
+    #[cfg(windows)]
+    wait_streak: WaitStreak,
     swapchain_loader: ash::khr::swapchain::Device,
 
     swapchain: vk::SwapchainKHR,
@@ -785,6 +828,36 @@ pub struct Gfx {
     last_gpu_ns: u64,
 }
 
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct WaitStreak(u8);
+
+#[cfg(any(windows, test))]
+impl WaitStreak {
+    const LIMIT: u8 = 32;
+    fn timeout(&mut self) -> bool {
+        self.0 = self.0.saturating_add(1);
+        self.0 == Self::LIMIT
+    }
+    fn reset(&mut self) { self.0 = 0; }
+    fn paused(&self) -> bool { self.0 >= Self::LIMIT }
+}
+
+#[test]
+fn present_wait_only_backs_off_after_consecutive_timeouts() {
+    let mut streak = WaitStreak::default();
+    for _ in 0..2 {
+        for _ in 0..31 { assert!(!streak.timeout()); }
+        assert!(!streak.paused());
+        streak.reset();
+    }
+    for _ in 0..31 { assert!(!streak.timeout()); }
+    assert!(streak.timeout());
+    assert!(streak.paused());
+    streak.reset();
+    assert!(!streak.paused());
+}
+
 impl Gfx {
     /// # Safety
     /// The handles in `surface` must stay valid for the lifetime of the
@@ -797,16 +870,26 @@ impl Gfx {
         let entry = ash::Entry::load().map_err(|e| GfxError(format!("no Vulkan loader: {e}")))?;
         let app = vk::ApplicationInfo::default().application_name(c"rsu").api_version(vk::API_VERSION_1_3);
         let platform_ext = match surface {
+            #[cfg(windows)]
+            SurfaceHandle::Win32 { .. } => ash::khr::win32_surface::NAME,
             SurfaceHandle::Wayland { .. } => ash::khr::wayland_surface::NAME,
             SurfaceHandle::Xcb { .. } => ash::khr::xcb_surface::NAME,
         };
         let exts = [ash::khr::surface::NAME.as_ptr(), platform_ext.as_ptr()];
+        #[cfg(windows)]
+        let (exts, candidate) = exclusive::instance_extensions(&entry, surface, exts);
         let instance = entry.create_instance(
             &vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&exts),
             None,
         )?;
         let surface_loader = ash::khr::surface::Instance::new(&entry, &instance);
         let surface = match surface {
+            #[cfg(windows)]
+            SurfaceHandle::Win32 { hinstance, hwnd, .. } => ash::khr::win32_surface::Instance::new(&entry, &instance)
+                .create_win32_surface(
+                    &vk::Win32SurfaceCreateInfoKHR::default().hinstance(hinstance as isize).hwnd(hwnd as isize),
+                    None,
+                )?,
             SurfaceHandle::Wayland { display, surface } => ash::khr::wayland_surface::Instance::new(&entry, &instance)
                 .create_wayland_surface(
                     &vk::WaylandSurfaceCreateInfoKHR::default().display(display.cast()).surface(surface.cast()),
@@ -851,16 +934,82 @@ impl Gfx {
             .unwrap_or_default();
 
         let queue_info = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.0])];
-        let dev_exts = [ash::khr::swapchain::NAME.as_ptr()];
-        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
-        let device = instance.create_device(
-            pdev,
-            &vk::DeviceCreateInfo::default()
-                .queue_create_infos(&queue_info)
-                .enabled_extension_names(&dev_exts)
-                .push_next(&mut f13),
-            None,
-        )?;
+        #[cfg(windows)]
+        if std::env::var_os("RSU_LATENCY_REPORT").is_some() {
+            let status = match instance.enumerate_device_extension_properties(pdev) {
+                Ok(list) if list.iter().any(|e| e.extension_name_as_c_str().ok() == Some(ash::nv::low_latency2::NAME)) => "advertised",
+                Ok(_) => "absent",
+                Err(_) => "unknown",
+            };
+            eprintln!("VK_NV_low_latency2={status}");
+        }
+        let requested = std::env::var("RSU_PRESENT_WAIT").as_deref() == Ok("1");
+        let mut enabled = false;
+        if requested {
+            let extensions = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
+            if [ash::khr::present_id::NAME, ash::khr::present_wait::NAME].iter().all(|name|
+                extensions.iter().any(|e| e.extension_name_as_c_str().ok() == Some(*name))) {
+                let mut id = vk::PhysicalDevicePresentIdFeaturesKHR::default();
+                let mut wait = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
+                instance.get_physical_device_features2(pdev, &mut vk::PhysicalDeviceFeatures2::default()
+                    .push_next(&mut id).push_next(&mut wait));
+                enabled = id.present_id != 0 && wait.present_wait != 0;
+            }
+        }
+        #[cfg(windows)]
+        let mut candidate = candidate.filter(|_| exclusive::supported(&instance, pdev));
+        #[cfg(windows)]
+        let mut nv = reflex::request(&instance, pdev);
+        let create = |opt: bool, fse: bool, latency: bool| {
+            let extensions = [ash::khr::swapchain::NAME.as_ptr(), ash::khr::present_id::NAME.as_ptr(),
+                              ash::khr::present_wait::NAME.as_ptr()];
+            let mut extensions = extensions[..if opt {3} else {1}].to_vec();
+            if latency {
+                if !opt { extensions.push(ash::khr::present_id::NAME.as_ptr()); }
+                extensions.push(ash::nv::low_latency2::NAME.as_ptr());
+            }
+            if fse { extensions.push(ash::ext::full_screen_exclusive::NAME.as_ptr()); }
+            let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
+            let mut id = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
+            let mut wait = vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
+            let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queue_info)
+                .enabled_extension_names(&extensions).push_next(&mut f13);
+            let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
+            if opt || latency { info = info.push_next(&mut id); }
+            if opt { info = info.push_next(&mut wait); }
+            if latency { info = info.push_next(&mut timeline); }
+            instance.create_device(pdev, &info, None)
+        };
+        #[cfg(windows)]
+        let first = match create(enabled, candidate.is_some(), nv.is_some()) {
+            Err(e) if nv.is_some() => {
+                eprintln!("reflex=off device creation: {e:?}");
+                nv = None;
+                create(enabled, candidate.is_some(), false)
+            }
+            result => result,
+        };
+        #[cfg(windows)]
+        let attempt = match first {
+            Err(e) if candidate.is_some() => {
+                eprintln!("fullscreen=borderless device creation: {e:?}");
+                candidate = None;
+                create(enabled, false, false)
+            }
+            result => result,
+        };
+        #[cfg(not(windows))]
+        let attempt = create(enabled, false, false);
+        let device = match attempt {
+            Err(e) if enabled => {
+                eprintln!("present_wait device creation failed: {e:?}, retrying without it");
+                enabled = false;
+                create(false, false, false)?
+            }
+            result => result?,
+        };
+        if requested { eprintln!("present_wait={}", if enabled {"enabled"} else {"unsupported"}); }
+        let present_wait = enabled.then(|| ash::khr::present_wait::Device::new(&instance, &device));
         let queue = device.get_device_queue(family, 0);
         let swapchain_loader = ash::khr::swapchain::Device::new(&instance, &device);
 
@@ -1081,6 +1230,10 @@ impl Gfx {
         };
 
         let mut gfx = Gfx {
+            #[cfg(windows)]
+            exclusive: candidate.map(|hwnd| exclusive::Access::new(hwnd, &entry, &instance, &device)),
+            #[cfg(windows)]
+            reflex: nv.and_then(|boost| reflex::Reflex::new(&instance, &device, boost)),
             _entry: entry,
             instance,
             surface_loader,
@@ -1088,6 +1241,12 @@ impl Gfx {
             pdev,
             device,
             queue,
+            present_wait,
+            present_id: 0,
+            waits: 0,
+            timeouts: 0,
+            #[cfg(windows)]
+            wait_streak: WaitStreak::default(),
             swapchain_loader,
             swapchain: vk::SwapchainKHR::null(),
             format,
@@ -1311,6 +1470,8 @@ impl Gfx {
             } else {
                 caps.current_extent
             };
+            #[cfg(windows)]
+            if let Some(access) = &mut self.exclusive { access.release(self.swapchain); }
             for v in self.views.drain(..) {
                 self.device.destroy_image_view(v, None);
             }
@@ -1338,6 +1499,12 @@ impl Gfx {
                 .into_iter()
                 .find(|a| caps.supported_composite_alpha.contains(*a))
                 .unwrap_or(vk::CompositeAlphaFlagsKHR::OPAQUE);
+            #[cfg(windows)]
+            if (self.exclusive.is_some() || self.reflex.is_some()) && self.swapchain != vk::SwapchainKHR::null() {
+                // A failed create retires oldSwapchain too; don't reuse it on fallback.
+                self.swapchain_loader.destroy_swapchain(self.swapchain, None);
+                self.swapchain = vk::SwapchainKHR::null();
+            }
             let old = self.swapchain;
             let info = vk::SwapchainCreateInfoKHR::default()
                 .surface(self.surface)
@@ -1353,7 +1520,30 @@ impl Gfx {
                 .present_mode(self.mode.vk())
                 .clipped(true)
                 .old_swapchain(old);
-            self.swapchain = self.swapchain_loader.create_swapchain(&info, None)?;
+            #[cfg(windows)]
+            {
+                let mut create = |ci: vk::SwapchainCreateInfoKHR<'_>| match &mut self.exclusive {
+                    Some(access) => access.create(self.pdev, &self.swapchain_loader, ci),
+                    None => self.swapchain_loader.create_swapchain(&ci, None),
+                };
+                self.swapchain = if let Some(r) = self.reflex.as_mut().filter(|r| r.enabled) {
+                    let mut latency = vk::SwapchainLatencyCreateInfoNV::default().latency_mode_enable(true);
+                    match create(info.push_next(&mut latency)) {
+                        Ok(chain) => { r.configure(chain); chain }
+                        Err(e) => {
+                            eprintln!("reflex=off swapchain: {e:?}");
+                            r.enabled = false;
+                            r.started = false;
+                            create(info)?
+                        }
+                    }
+                } else { create(info)? };
+            }
+            #[cfg(not(windows))]
+            { self.swapchain = self.swapchain_loader.create_swapchain(&info, None)?; }
+            self.present_id = 0;
+            #[cfg(windows)]
+            self.wait_streak.reset();
             if old != vk::SwapchainKHR::null() {
                 self.swapchain_loader.destroy_swapchain(old, None);
             }
@@ -1386,6 +1576,40 @@ impl Gfx {
                 return Ok(false);
             }
         }
+        // Never block input or audio. A timeout allows the next frame through.
+        let wait = self.present_wait.as_ref();
+        #[cfg(windows)]
+        let wait = wait.filter(|_| !self.wait_streak.paused());
+        if let Some(loader) = wait {
+            if self.present_id != 0 {
+                // SAFETY: only successful presentations on this live swapchain are waited on.
+                match unsafe { loader.wait_for_present(self.swapchain, self.present_id, 2_000_000) } {
+                    Ok(()) => {
+                        self.waits += 1;
+                        #[cfg(windows)]
+                        self.wait_streak.reset();
+                    }
+                    #[cfg(windows)]
+                    Err(vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) => {
+                        self.exclusive_lost();
+                        return Ok(false);
+                    }
+                    Err(vk::Result::TIMEOUT) => {
+                        self.timeouts += 1;
+                        // Keep present IDs monotonic. Retry waits on the next swapchain.
+                        #[cfg(windows)]
+                        if self.mode.vk() == vk::PresentModeKHR::IMMEDIATE && self.wait_streak.timeout() {
+                            eprintln!("present_wait=paused consecutive_timeouts={} until swapchain recreation", WaitStreak::LIMIT);
+                        }
+                    }
+                    Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::SUBOPTIMAL_KHR) => {
+                        self.needs_recreate = true;
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
         let slot = &mut self.slots[self.slot];
         // SAFETY: swapchain and semaphore are valid; the semaphore is
         // unsignalled because the slot's previous submit consumed it.
@@ -1398,6 +1622,11 @@ impl Gfx {
                 self.needs_recreate |= suboptimal;
                 slot.batch.clear();
                 Ok(true)
+            }
+            #[cfg(windows)]
+            Err(vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) => {
+                self.exclusive_lost();
+                Ok(false)
             }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 self.needs_recreate = true;
@@ -1666,26 +1895,54 @@ impl Gfx {
         let indices = [self.image_index];
         // SAFETY: every handle is valid; the fence is signalled (never used,
         // or waited on by `wait_previous` a frame ago) so it can be reset.
+        #[cfg(windows)]
+        let nv_frame = self.reflex.as_ref().is_some_and(|r| r.started);
+        #[cfg(not(windows))]
+        let nv_frame = false;
+        let use_id = self.present_wait.is_some() || nv_frame;
+        let next_id = self.present_id + 1;
+        #[cfg(windows)]
+        let next_id = self.reflex_id().unwrap_or(next_id);
         let presented = unsafe {
             self.device.reset_fences(&[slot.fence])?;
-            self.device.queue_submit(
-                self.queue,
-                &[vk::SubmitInfo::default()
-                    .wait_semaphores(&wait)
-                    .wait_dst_stage_mask(&[vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT])
-                    .command_buffers(&cmds)
-                    .signal_semaphores(&done)],
-                slot.fence,
-            )?;
-            self.swapchain_loader.queue_present(
-                self.queue,
-                &vk::PresentInfoKHR::default().wait_semaphores(&done).swapchains(&swapchains).image_indices(&indices),
-            )
+            let submit = vk::SubmitInfo::default()
+                .wait_semaphores(&wait)
+                .wait_dst_stage_mask(&[vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT])
+                .command_buffers(&cmds)
+                .signal_semaphores(&done);
+            #[cfg(windows)]
+            let mut tag = vk::LatencySubmissionPresentIdNV::default().present_id(next_id);
+            #[cfg(windows)]
+            let submit = if nv_frame { submit.push_next(&mut tag) } else { submit };
+            self.device.queue_submit(self.queue, &[submit], slot.fence)?;
+            let mut info = vk::PresentInfoKHR::default().wait_semaphores(&done).swapchains(&swapchains).image_indices(&indices);
+            let ids = [next_id];
+            let mut id = vk::PresentIdKHR::default().present_ids(&ids);
+            if use_id { info = info.push_next(&mut id); }
+            #[cfg(windows)]
+            if nv_frame {
+                self.mark(vk::LatencyMarkerNV::RENDERSUBMIT_END);
+                self.mark(vk::LatencyMarkerNV::PRESENT_START);
+            }
+            let result = self.swapchain_loader.queue_present(self.queue, &info);
+            #[cfg(windows)]
+            if nv_frame {
+                self.mark(vk::LatencyMarkerNV::PRESENT_END);
+                if let Some(r) = &mut self.reflex { r.started = false; }
+            }
+            result
         };
         self.prev_in_flight = true;
         self.slot = (self.slot + 1) % SLOTS;
         match presented {
-            Ok(suboptimal) => self.needs_recreate |= suboptimal,
+            Ok(suboptimal) => {
+                if use_id { self.present_id = next_id; }
+                self.needs_recreate |= suboptimal;
+            }
+            #[cfg(windows)]
+            Err(vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) => {
+                self.exclusive_lost();
+            }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.needs_recreate = true,
             Err(e) => return Err(e.into()),
         }
@@ -1695,10 +1952,20 @@ impl Gfx {
 
 impl Drop for Gfx {
     fn drop(&mut self) {
+        if self.present_wait.is_some() {
+            let state = "active";
+            #[cfg(windows)]
+            let state = if self.wait_streak.paused() { "paused" } else { state };
+            eprintln!("present_wait={state} completed={} timeouts={}", self.waits, self.timeouts);
+        }
         // SAFETY: we own every handle; the device is idle before teardown.
         unsafe {
             let d = &self.device;
             let _ = d.device_wait_idle();
+            #[cfg(windows)]
+            if let Some(r) = &self.reflex { r.destroy(d); }
+            #[cfg(windows)]
+            if let Some(access) = &mut self.exclusive { access.release(self.swapchain); }
             for v in self.views.drain(..) {
                 d.destroy_image_view(v, None);
             }
@@ -2107,5 +2374,28 @@ mod slider_tests {
         let max_first = verts[..first_end].iter().map(|v| v.z).fold(0.0f32, f32::max);
         let min_second = verts[first_end..].iter().map(|v| v.z).fold(1.0f32, f32::min);
         assert!(min_second > max_first, "second slider min z {min_second} must exceed first slider max z {max_first}");
+    }
+
+    #[test]
+    fn slider_body_preserves_partial_alpha_for_hidden_fade() {
+        let mut storage = vec![std::mem::MaybeUninit::<Inst>::uninit(); 16];
+        let mut batch = unsafe { Batch::over(storage.as_mut_ptr().cast(), storage.len()) };
+        batch.slider_body([(0.0, 0.0), (100.0, 0.0)], 20.0, [255; 3], [100; 3], 128);
+        assert_eq!(batch.slider_draws().len(), 1);
+        let alpha = batch.slider_draws()[0].track[3];
+        assert!((alpha - 128.0 / 255.0).abs() < 1e-5, "expected ~0.502 alpha, got {alpha}");
+    }
+
+    #[test]
+    fn flashlight_emits_single_inst_with_cursor_flag_and_feather() {
+        let mut storage = vec![std::mem::MaybeUninit::<Inst>::uninit(); 16];
+        let mut batch = unsafe { Batch::over(storage.as_mut_ptr().cast(), storage.len()) };
+        batch.flashlight(0.0, 0.0, 2000.0, 120.0, 80.0, [0, 0, 0, 255], FLAG_AT_CURSOR);
+        assert_eq!(batch.len(), 1);
+        let inst = unsafe { storage[0].assume_init() };
+        assert_eq!(inst.kind, KIND_FLASHLIGHT | FLAG_AT_CURSOR);
+        assert_eq!(inst.p0, 120.0);
+        assert_eq!(inst.p1, 80 * 16);
+        assert_eq!(inst.color, [0, 0, 0, 255]);
     }
 }

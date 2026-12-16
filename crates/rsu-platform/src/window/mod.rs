@@ -1,10 +1,20 @@
 //! Window backends. The window exists to give Vulkan a surface and to report
 //! focus, size and fallback input; gameplay input normally comes from evdev.
 
+#[cfg(target_os = "linux")]
 mod wayland;
+#[cfg(target_os = "linux")]
 mod x11;
+#[cfg(target_os = "linux")]
 mod xkb;
+#[cfg(windows)]
+mod win32;
+#[cfg(windows)]
+pub use win32::Window;
+#[cfg(any(windows, test))]
+pub(crate) mod scancode;
 
+#[cfg(any(target_os = "linux", windows))]
 use std::ffi::c_void;
 
 #[derive(Clone, Copy, Debug)]
@@ -28,20 +38,20 @@ pub enum WinEvent {
     PointerButton {
         pressed: bool,
     },
-    /// A character typed by a key press in the user's layout (Wayland only).
+    /// A character typed by a key press in the user's layout (Wayland and Win32).
     Text(char),
     /// Vertical scrolling in wheel notches; positive is down.
     Scroll(f32),
 }
 
 /// What the compositor said about one frame, matched by the tag the frame
-/// was given in [`Window::request_feedback`].
+/// was given in `Window::request_feedback`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameFeedback {
     pub tag: u64,
     /// The frame was replaced by a newer one before it reached the screen.
     pub discarded: bool,
-    /// CLOCK_MONOTONIC time the frame started to show (scanout began), or 0
+    /// rsu_rt clock time the frame started to show (scanout began), or 0
     /// when the compositor uses another clock.
     pub shown_ns: u64,
     /// Length of the refresh cycle the frame went out in; 0 if unknown.
@@ -61,14 +71,20 @@ pub const FEEDBACK_ZERO_COPY: u32 = 0x8;
 /// Raw handles for creating a Vulkan surface.
 #[derive(Clone, Copy, Debug)]
 pub enum NativeSurface {
+    #[cfg(windows)]
+    Win32 { hinstance: *mut c_void, hwnd: *mut c_void },
+    #[cfg(target_os = "linux")]
     Wayland { display: *mut c_void, surface: *mut c_void },
+    #[cfg(target_os = "linux")]
     Xcb { connection: *mut c_void, window: u32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     Auto,
+    #[cfg(target_os = "linux")]
     Wayland,
+    #[cfg(target_os = "linux")]
     X11,
 }
 
@@ -82,11 +98,13 @@ pub struct WindowOptions {
 
 // One per program: the size of the variants does not matter.
 #[allow(clippy::large_enum_variant)]
+#[cfg(target_os = "linux")]
 pub enum Window {
     Wayland(wayland::WaylandWindow),
     X11(x11::X11Window),
 }
 
+#[cfg(target_os = "linux")]
 impl Window {
     pub fn open(opts: &WindowOptions) -> Result<Window, String> {
         let want_wayland = match opts.backend {
@@ -146,7 +164,7 @@ impl Window {
         }
     }
 
-    /// Answers to [`Window::request_feedback`] that arrived with the last
+    /// Answers to `Window::request_feedback` that arrived with the last
     /// `pump`. `out` is appended to.
     pub fn take_feedback(&mut self, out: &mut Vec<FrameFeedback>) {
         if let Window::Wayland(w) = self {
