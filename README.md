@@ -9,11 +9,10 @@ It's still early in development. Expect bugs, missing features, and things that 
 
 ## Download
 
-Grab the latest pre-built Linux binary from the **[Releases page](https://github.com/freed0my/rsu/releases)**:
+Grab the latest pre-built binaries from the **[Releases page](https://github.com/freed0my/rsu/releases)**:
 
 - **Linux x64**: [Download `v0.1.0-pre.1`](https://github.com/freed0my/rsu/releases/download/v0.1.0-pre.1/rsu-v0.1.0-pre.1-linux-x64.zip) (requires a Vulkan 1.3 driver and PipeWire)
-
-*(Windows builds are currently on hold.)*
+- **Windows x64** *(experimental)*: [Download `v0.1.0-pre.1`](https://github.com/freed0my/rsu/releases/download/v0.1.0-pre.1/rsu-v0.1.0-pre.1-windows-x64.zip) — **warning: may not work properly, the author uses Linux**
 
 ## Highlights
 
