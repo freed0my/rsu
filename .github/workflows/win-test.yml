@@ -1,0 +1,23 @@
+name: Windows Test Build
+
+on:
+  push:
+    branches:
+      - 'win-fix-test'
+
+jobs:
+  build-windows:
+    name: Build & test (windows-x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run Windows unit tests
+        run: cargo test --locked -p rsu-rt -p rsu-gfx -p rsu -- --test-threads=1
+      - name: Build release binary
+        run: cargo build --locked --release -p rsu --bin rsu
+      - name: Upload rsu.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rsu-windows-test
+          path: target/release/rsu.exe

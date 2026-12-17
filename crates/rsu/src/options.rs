@@ -2203,7 +2203,7 @@ mod tests {
                     assert_eq!(t.performance.flags,1);
                     t.performance.profile = 0;
                     o.search = "screen mode".into();
-                    for mode in ["Windowed", "Borderless", "Exclusive"] {
+                    for mode in ["Exclusive", "Windowed", "Borderless"] {
                         o.frame(batch, &idle, &m, &mut t);
                         o.frame(batch, &Input { y: click.y + m.px(46.0) * 0.3, ..click }, &m, &mut t);
                         assert_eq!(t.screen_mode.label(), mode);

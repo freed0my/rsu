@@ -339,8 +339,8 @@ impl Default for Config {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScreenMode {
     Windowed,
-    Borderless,
     #[default]
+    Borderless,
     Exclusive,
 }
 
@@ -468,7 +468,8 @@ impl Config {
                 "screen_mode" => c.screen_mode = match value.to_ascii_lowercase().as_str() {
                     "windowed" => ScreenMode::Windowed,
                     "borderless" => ScreenMode::Borderless,
-                    _ => ScreenMode::Exclusive,
+                    "exclusive" => ScreenMode::Exclusive,
+                    _ => ScreenMode::default(),
                 },
                 "performance_reflex" => c.performance.reflex = match value.to_ascii_lowercase().as_str() {
                     "on" => ReflexMode::On,

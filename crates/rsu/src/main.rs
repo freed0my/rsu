@@ -349,8 +349,8 @@ and exits when it is over.
   --bpm N               test pattern: tempo (default 120)
   --beat-offset-ms N    test pattern: time of the first beat in the track
 
-  --borderless          fullscreen without requesting exclusive access (Windows)
-  --exclusive           request exclusive fullscreen on Windows (default)
+  --borderless          fullscreen without requesting exclusive access (Windows default)
+  --exclusive           request exclusive fullscreen on Windows
   --windowed            open a window instead of going fullscreen
   --safe-mode           isolated settings and cache, windowed FIFO, no audio or evdev
   --x11 | --wayland     force a window backend (default: Wayland if available)
@@ -1499,7 +1499,7 @@ fn screen_mode_cli_overrides_only_this_launch() {
     assert_eq!(mode(&["--exclusive"]), ScreenMode::Exclusive);
     assert_eq!(mode(&["--exclusive", "--borderless"]), ScreenMode::Borderless);
     assert_eq!(mode(&["--exclusive", "--windowed"]), ScreenMode::Windowed);
-    assert_eq!(Config::parse("").screen_mode, ScreenMode::Exclusive);
+    assert_eq!(Config::parse("").screen_mode, ScreenMode::Borderless);
 }
 
 fn run(args: Args) -> Res<()> {

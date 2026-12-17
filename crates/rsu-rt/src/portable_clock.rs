@@ -22,7 +22,7 @@ fn timer_path() {
     eprintln!("high resolution waits={n}");
     if std::env::var_os("RSU_REQUIRE_HIRES").is_some() {
         assert!(n > 0);
-    } else if std::env::var_os("RSU_HIRES").is_none() {
+    } else if std::env::var("RSU_HIRES").as_deref() == Ok("0") {
         assert_eq!(n, 0);
     }
 }
@@ -43,7 +43,7 @@ mod hires {
     }
     thread_local! { static TIMER:std::cell::RefCell<Option<Timer>>=std::cell::RefCell::new(open()); }
     fn open() -> Option<Timer> {
-        if std::env::var("RSU_HIRES").as_deref() != Ok("1") {
+        if std::env::var("RSU_HIRES").as_deref() == Ok("0") {
             return None;
         }
         let h = unsafe {
@@ -163,8 +163,14 @@ fn bounded_and_recovers() {
     p.wait_with(100, 99, 60_000, |_| panic!("expired deadline"));
 }
 thread_local! {
- static PACER:std::cell::RefCell<Option<Pacer>>=std::cell::RefCell::new(
- (std::env::var("RSU_ADAPTIVE_PACING").as_deref()==Ok("1")).then(Pacer::default));
+    static PACER: std::cell::RefCell<Option<Pacer>> = std::cell::RefCell::new({
+        let enabled = match std::env::var("RSU_ADAPTIVE_PACING").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => cfg!(windows),
+        };
+        enabled.then(Pacer::default)
+    });
 }
 pub fn sleep_until_precise(deadline: u64, spin_ns: u64) {
     PACER.with_borrow_mut(|state| match state {

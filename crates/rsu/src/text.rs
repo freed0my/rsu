@@ -99,26 +99,44 @@ impl Font {
     }
 }
 
-/// Find the system's default sans-serif font: ask fontconfig, then look in
-/// the usual places.
+#[cfg(any(windows, test))]
+fn windows_font_candidates(windir: Option<&str>) -> [std::path::PathBuf; 4] {
+    let base = std::path::Path::new(windir.filter(|s| !s.is_empty()).unwrap_or(r"C:\Windows")).join("Fonts");
+    [
+        base.join("segoeui.ttf"),
+        base.join("arial.ttf"),
+        base.join("tahoma.ttf"),
+        base.join("calibri.ttf"),
+    ]
+}
+
+/// Find the system's default sans-serif font.
 pub fn system_font() -> Option<Vec<u8>> {
-    let asked = std::process::Command::new("fc-match")
-        .args(["-f", "%{file}", "sans-serif:style=Regular"])
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-    let usual = [
-        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/gnu-free/FreeSans.otf",
-    ];
-    let found =
-        asked.iter().map(String::as_str).chain(usual).filter(|p| !p.is_empty()).find_map(|p| std::fs::read(p).ok());
-    found
+    #[cfg(windows)]
+    {
+        let windir = std::env::var("WINDIR").ok();
+        return windows_font_candidates(windir.as_deref()).into_iter().find_map(|p| std::fs::read(p).ok());
+    }
+    #[cfg(not(windows))]
+    {
+        let asked = std::process::Command::new("fc-match")
+            .args(["-f", "%{file}", "sans-serif:style=Regular"])
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        let usual = [
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/gnu-free/FreeSans.otf",
+        ];
+        let found =
+            asked.iter().map(String::as_str).chain(usual).filter(|p| !p.is_empty()).find_map(|p| std::fs::read(p).ok());
+        found
+    }
 }
 
 /// Use `font` for all text from now on. Its glyphs must stay where they are
@@ -375,5 +393,15 @@ mod tests {
         write!(s, "{}", 123456).unwrap();
         write!(s, "abcdef").unwrap();
         assert_eq!(s.as_str(), "123456ab");
+    }
+
+    #[test]
+    fn windows_font_candidates_prefer_segoe_ui_in_windir() {
+        let custom = windows_font_candidates(Some("D:\\Win"));
+        assert_eq!(custom[0], std::path::PathBuf::from("D:\\Win").join("Fonts").join("segoeui.ttf"));
+        assert_eq!(custom[1], std::path::PathBuf::from("D:\\Win").join("Fonts").join("arial.ttf"));
+        let fallback = windows_font_candidates(None);
+        assert_eq!(fallback[0], std::path::PathBuf::from(r"C:\Windows").join("Fonts").join("segoeui.ttf"));
+        assert_eq!(windows_font_candidates(Some("")), fallback);
     }
 }

@@ -902,8 +902,8 @@ impl Gfx {
                 )?,
         };
 
-        // First device that can draw to this surface; discrete GPUs win.
-        let mut pick: Option<(vk::PhysicalDevice, u32, bool)> = None;
+        // First device that can draw to this surface; prefer discrete > integrated > virtual > other > CPU.
+        let mut pick: Option<(vk::PhysicalDevice, u32, u8)> = None;
         for pd in instance.enumerate_physical_devices()? {
             let props = instance.get_physical_device_properties(pd);
             if props.api_version < vk::API_VERSION_1_3 {
@@ -915,9 +915,9 @@ impl Gfx {
                         && surface_loader.get_physical_device_surface_support(pd, i as u32, surface).unwrap_or(false)
                 });
             if let Some(f) = family {
-                let discrete = props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU;
-                if pick.is_none() || (discrete && !pick.unwrap().2) {
-                    pick = Some((pd, f as u32, discrete));
+                let rank = device_rank(props.device_type);
+                if pick.map_or(true, |p| rank > p.2) {
+                    pick = Some((pd, f as u32, rank));
                 }
             }
         }
@@ -1598,8 +1598,8 @@ impl Gfx {
                         self.timeouts += 1;
                         // Keep present IDs monotonic. Retry waits on the next swapchain.
                         #[cfg(windows)]
-                        if self.mode.vk() == vk::PresentModeKHR::IMMEDIATE && self.wait_streak.timeout() {
-                            eprintln!("present_wait=paused consecutive_timeouts={} until swapchain recreation", WaitStreak::LIMIT);
+                        if self.wait_streak.timeout() {
+                            eprintln!("present_wait=paused mode={} consecutive_timeouts={} until swapchain recreation", self.mode.name(), WaitStreak::LIMIT);
                         }
                     }
                     Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::SUBOPTIMAL_KHR) => {
@@ -2397,5 +2397,23 @@ mod slider_tests {
         assert_eq!(inst.p0, 120.0);
         assert_eq!(inst.p1, 80 * 16);
         assert_eq!(inst.color, [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn device_rank_prefers_hardware_over_cpu() {
+        assert!(device_rank(vk::PhysicalDeviceType::DISCRETE_GPU) > device_rank(vk::PhysicalDeviceType::INTEGRATED_GPU));
+        assert!(device_rank(vk::PhysicalDeviceType::INTEGRATED_GPU) > device_rank(vk::PhysicalDeviceType::VIRTUAL_GPU));
+        assert!(device_rank(vk::PhysicalDeviceType::VIRTUAL_GPU) > device_rank(vk::PhysicalDeviceType::OTHER));
+        assert!(device_rank(vk::PhysicalDeviceType::OTHER) > device_rank(vk::PhysicalDeviceType::CPU));
+    }
+}
+
+fn device_rank(ty: vk::PhysicalDeviceType) -> u8 {
+    match ty {
+        vk::PhysicalDeviceType::DISCRETE_GPU => 4,
+        vk::PhysicalDeviceType::INTEGRATED_GPU => 3,
+        vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
+        vk::PhysicalDeviceType::OTHER => 1,
+        _ => 0,
     }
 }
