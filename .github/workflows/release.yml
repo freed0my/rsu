@@ -25,9 +25,6 @@ jobs:
           - os: ubuntu-latest
             platform: linux-x64
             bin: rsu
-          - os: windows-latest
-            platform: windows-x64
-            bin: rsu.exe
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
     steps:
@@ -40,7 +37,6 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install Linux dependencies
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -52,19 +48,11 @@ jobs:
         run: cargo build --locked --release -p rsu --bin rsu
 
       - name: Package archive (Linux)
-        if: runner.os == 'Linux'
         run: |
           mkdir -p dist
           cp target/release/rsu dist/rsu
           cp LICENSE dist/LICENSE
           (cd dist && zip -6 "rsu-${TAG}-${{ matrix.platform }}.zip" rsu LICENSE && unzip -t "rsu-${TAG}-${{ matrix.platform }}.zip")
-
-      - name: Package archive (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path target/release/rsu.exe, LICENSE -DestinationPath "dist/rsu-$env:TAG-${{ matrix.platform }}.zip" -Force
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
