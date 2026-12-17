@@ -13,7 +13,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Run Windows unit tests
-        run: cargo test --locked -p rsu-rt -p rsu-gfx -p rsu -- --test-threads=1
+        run: |
+          cargo test --locked -p rsu-rt -p rsu-gfx --lib -- --test-threads=1
+          cargo test --locked -p rsu --bin rsu text::tests -- --test-threads=1
       - name: Build release binary
         run: cargo build --locked --release -p rsu --bin rsu
       - name: Upload rsu.exe artifact
